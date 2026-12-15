@@ -390,3 +390,92 @@ def test_evaluation_worker_persists_draft_grade_native_datetimes_and_rubric_max(
 
     repo_root = Path(__file__).resolve().parents[2]
     assert list(repo_root.rglob("*.db")) == []
+
+
+def test_gemini_interactions_api_with_search_and_plagiarism_words():
+    """Verify Gemini Interactions API path parses fenced JSON, search steps, and peer/AI plagiarised words."""
+    interaction_json = {
+        "readable": True,
+        "prompt_injection_detected": False,
+        "criteria": [
+            {
+                "criterion_id": "c1",
+                "tier_id": "c1_t1",
+                "confidence": 0.92,
+                "justification": "Correct recursive base case.",
+                "evidence": ["if n <= 1: return n"],
+            }
+        ],
+        "overall_feedback": "Clear recursive structure.",
+        "strengths": ["Clean recursion"],
+        "improvements": ["Add memoization"],
+        "flags": [],
+        "ai_plagiarism_percentage": 42.5,
+        "ai_likelihood_rating": "Medium",
+        "ai_plagiarised_words": ["Furthermore, it is crucial to consider"],
+        "peer_plagiarism_percentage": 18.0,
+        "peer_plagiarised_words": ["def fib_dp_helper(n):"],
+        "web_plagiarism_percentage": 12.0,
+        "web_sources": [],
+    }
+
+    calls = []
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                output_text=f"```json\n{json.dumps(interaction_json)}\n```",
+                steps=[
+                    SimpleNamespace(
+                        type="google_search_result",
+                        result=[
+                            SimpleNamespace(
+                                url="https://example.com/fib",
+                                title="Fibonacci Reference",
+                                snippet="if n <= 1: return n",
+                            )
+                        ],
+                    ),
+                    SimpleNamespace(
+                        type="model_output",
+                        content=[SimpleNamespace(type="text", text=json.dumps(interaction_json))],
+                    ),
+                ],
+            )
+
+    fake_client = SimpleNamespace(interactions=FakeInteractions())
+    rubric = [
+        {
+            "id": "c1",
+            "name": "Correctness",
+            "max_points": 20.0,
+            "weight": 20.0,
+            "levels": [{"id": "c1_t1", "level_name": "Exemplary", "points": 20.0}],
+        }
+    ]
+
+    with patch.object(gemini_service, "client", fake_client):
+        res = gemini_service.evaluate_with_phase5_prompt(
+            submission_text="def fib_dp_helper(n):\n    if n <= 1: return n\n" * 3,
+            rubric_criteria=rubric,
+            reference_solution="def fib(n): return n if n <= 1 else fib(n-1)+fib(n-2)",
+            max_score=20.0,
+            peer_submissions_context="Peer 1: def fib_dp_helper(n): pass",
+        )
+
+    assert len(calls) == 1
+    assert calls[0]["model"].startswith("models/")
+    assert calls[0]["tools"] == [{"type": "google_search"}]
+    assert calls[0]["generation_config"] == {"max_output_tokens": 65536, "thinking_level": "high"}
+    assert res["score"] == 20.0
+    assert res["max_score"] == 20.0
+    assert res["ai_plagiarism_percentage"] == 42.5
+    assert res["peer_plagiarism_percentage"] == 18.0
+    assert res["web_plagiarism_percentage"] == 12.0
+    assert res["ai_plagiarised_words"] == ["Furthermore, it is crucial to consider"]
+    assert res["peer_plagiarised_words"] == ["def fib_dp_helper(n):"]
+    assert res["web_sources"] == [
+        {"url": "https://example.com/fib", "title": "Fibonacci Reference", "snippet": "if n <= 1: return n", "match_pct": None}
+    ]
+

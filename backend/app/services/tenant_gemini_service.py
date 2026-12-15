@@ -22,11 +22,12 @@ except ImportError:
 
 
 class TenantGeminiEvaluator:
-    """Async evaluation service utilizing Gemini 2.5 Flash with structured response schema."""
+    """Async evaluation service utilizing configured Gemini model with structured response schema."""
 
-    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-2.5-flash"):
+    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
         self.api_key = api_key or getattr(settings, "GEMINI_API_KEY", "")
-        self.model_name = model_name
+        raw_model = model_name or getattr(settings, "GEMINI_MODEL", "models/gemini-4-hydrogen") or "models/gemini-4-hydrogen"
+        self.model_name = raw_model if raw_model.startswith("models/") else f"models/{raw_model}"
         self.client = None
 
         if _GOOGLE_GENAI_AVAILABLE and self.api_key:
@@ -75,32 +76,49 @@ Output a valid JSON object matching the exact schema requirements:
         prompt = self._build_prompt(rubric_text, extracted_text, student_identifier)
         token_count = 0
 
-        # Primary Path: Google GenAI SDK with structured response schema
+        # Primary Path: Google GenAI Interactions API / generate_content with structured JSON
         if self.client:
             try:
-                config = types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=EvaluationOutput,
-                    temperature=0.2,
-                )
-                response = await self.client.aio.models.generate_content(
-                    model=self.model_name,
-                    contents=prompt,
-                    config=config,
-                )
+                raw_text = ""
+                if hasattr(self.client, "interactions") and hasattr(self.client.interactions, "create"):
+                    try:
+                        interaction = self.client.interactions.create(
+                            model=self.model_name,
+                            input=prompt,
+                            system_instruction="You are a senior academic grading evaluator. Respond ONLY with a valid JSON object matching the required keys: score, criteria_breakdown, feedback, improvement_areas.",
+                            generation_config={"max_output_tokens": 65536, "thinking_level": "high"},
+                        )
+                        raw_text = getattr(interaction, "output_text", None) or ""
+                    except Exception as inter_err:
+                        logger.warning(f"[GEMINI-EVAL-INTERACT-WARN] Falling back to generate_content: {inter_err}")
 
-                # Extract token usage metadata if available
-                usage = getattr(response, "usage_metadata", None)
-                if usage:
-                    token_count = getattr(usage, "total_token_count", 0) or 0
+                if not raw_text and hasattr(self.client, "aio"):
+                    fallback_model = self.model_name if "gemini-2.5" not in self.model_name else "models/gemini-3.5-flash-lite"
+                    config = types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=EvaluationOutput,
+                        temperature=0.2,
+                    )
+                    response = await self.client.aio.models.generate_content(
+                        model=fallback_model,
+                        contents=prompt,
+                        config=config,
+                    )
+                    usage = getattr(response, "usage_metadata", None)
+                    if usage:
+                        token_count = getattr(usage, "total_token_count", 0) or 0
+                    raw_text = response.text or "{}"
 
-                raw_text = response.text or "{}"
-                result = EvaluationOutput.model_validate_json(raw_text)
-                logger.info(
-                    f"[GEMINI-EVAL-SUCCESS] Evaluated student={student_identifier}: "
-                    f"score={result.score}, tokens={token_count}"
-                )
-                return result, token_count
+                if raw_text:
+                    cleaned = raw_text.strip()
+                    if cleaned.startswith("```"):
+                        cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+                    result = EvaluationOutput.model_validate_json(cleaned)
+                    logger.info(
+                        f"[GEMINI-EVAL-SUCCESS] Evaluated student={student_identifier}: "
+                        f"score={result.score}, tokens={token_count}"
+                    )
+                    return result, token_count
 
             except ValidationError as val_err:
                 logger.error(f"[GEMINI-EVAL-SCHEMA-ERR] Output schema validation error: {val_err}")

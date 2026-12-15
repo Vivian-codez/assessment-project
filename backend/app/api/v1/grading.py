@@ -151,7 +151,17 @@ def get_submission_review_detail(
     plagiarised_words = []
     if matching_match and matching_match.matching_phrases:
         matching_phrase = matching_match.matching_phrases[0]
-        plagiarised_words = matching_match.matching_phrases
+        plagiarised_words = list(matching_match.matching_phrases)
+    if draft and isinstance(draft.plagiarism_report, dict):
+        report_words = (
+            draft.plagiarism_report.get("plagiarised_words")
+            or [
+                *(draft.plagiarism_report.get("peer_plagiarised_words") or []),
+                *(draft.plagiarism_report.get("ai_plagiarised_words") or []),
+            ]
+        )
+        if report_words:
+            plagiarised_words = list(dict.fromkeys([*plagiarised_words, *report_words]))
 
     criteria_scores = draft.criteria_scores if draft else []
     ai_feedback = draft.ai_feedback if draft else ""
@@ -205,38 +215,58 @@ def evaluate_single_submission(
     if not sub:
         raise HTTPException(status_code=404, detail="Submission not found")
 
-    # Import gemini_service for AI evaluation
     from app.services.gemini_service import gemini_service
-    # Import supabase_service for cloud data syncing
-    from app.services.supabase_service import supabase_service
-    # Import ferpa_service for PII sanitization
     from app.services.ferpa_service import ferpa_service
-    # Import Assignment database model
+    from app.services.rubric_utils import get_criterion_max_points
     from app.models.assignment import Assignment
-    # Import helper function to ensure assignment exists
+    from app.models.rubric import Rubric
     from app.workers.evaluation_tasks import _ensure_assignment_in_db
 
-    # Query local database for assignment
-    assignment = db.query(Assignment).filter(Assignment.id == sub.assignment_id).first()
-    # If assignment not found locally, ensure it exists in database
+    assignment = db.query(Assignment).filter(
+        Assignment.id == sub.assignment_id,
+        Assignment.deleted_at.is_(None),
+    ).first()
     if not assignment:
-        # Ensure assignment exists in database and fetch instance
         assignment = _ensure_assignment_in_db(db, sub.assignment_id)
-    # Define standard rubric criteria list for evaluation
-    rubric_criteria = [
-        {"name": "Understanding", "description": "Conceptual clarity and depth", "weight": 30.0, "max_score": 30.0},
-        {"name": "Accuracy", "description": "Correctness of algorithmic solution", "weight": 40.0, "max_score": 40.0},
-        {"name": "Presentation", "description": "Structure and clarity", "weight": 30.0, "max_score": 30.0},
-    ]
 
-    # Fetch peer submissions for peer-to-peer corpus
-    # Retrieve peer submissions excluding the current submission
-    peer_subs = supabase_service.get_peer_submissions(sub.assignment_id, exclude_submission_id=sub.id)
-    # Join peer submission text snippets into peer corpus string
+    rubric_criteria = []
+    if assignment and assignment.rubric_id:
+        rub = db.query(Rubric).filter(
+            Rubric.id == assignment.rubric_id,
+            Rubric.deleted_at.is_(None),
+        ).first()
+        if rub and rub.criteria:
+            rubric_criteria = [
+                {
+                    "name": c.criterion_name or c.name or "Criterion",
+                    "description": c.description or "",
+                    "weight": c.weight or 25.0,
+                    "max_score": get_criterion_max_points(c),
+                }
+                for c in rub.criteria
+            ]
+    if not rubric_criteria:
+        rubric_criteria = [
+            {"name": "Understanding", "description": "Conceptual clarity and depth", "weight": 30.0, "max_score": 30.0},
+            {"name": "Accuracy", "description": "Correctness of algorithmic solution", "weight": 40.0, "max_score": 40.0},
+            {"name": "Presentation", "description": "Structure and clarity", "weight": 30.0, "max_score": 30.0},
+        ]
+
+    # Query peer submissions directly via SQLAlchemy PostgreSQL
+    peer_rows = (
+        db.query(Submission)
+        .filter(
+            Submission.assignment_id == sub.assignment_id,
+            Submission.id != sub.id,
+            Submission.deleted_at.is_(None),
+        )
+        .limit(8)
+        .all()
+    )
     peer_corpus = "\n---\n".join([
-        f"Peer Submission {p['id']} ({p.get('student_name', 'Student')}):\n{p.get('extracted_text', '')[:2000]}"
-        for p in peer_subs[:8]
-    ]) if peer_subs else "No other peer submissions available."
+        f"Peer Submission {p.id} ({p.student_name}):\n{(p.extracted_text or p.content or '')[:2000]}"
+        for p in peer_rows
+    ]) if peer_rows else "No other peer submissions available."
 
     # Prepare sanitized text stripping PII under FERPA guidelines
     pseudo_id, sanitized_text = ferpa_service.prepare_for_ai_evaluation(
@@ -291,55 +321,36 @@ def evaluate_single_submission(
         for c in ai_result.criteria_evaluations
     ]
 
+    plag_report_payload = {
+        "peer_to_peer_score": sub.similarity_score,
+        "public_source_score": sub.web_plagiarism_score,
+        "ai_probability": sub.ai_content_probability,
+        "plagiarised_words": ai_result.plagiarised_words or [],
+    }
+
     # Retrieve existing draft grade for this submission
     draft = sub.draft_grade
-    # If no draft exists, create a new DraftGrade record
     if not draft:
-        # Instantiate new DraftGrade entity
         draft = DraftGrade(
             id=f"draft_{uuid.uuid4().hex[:12]}",
             submission_id=sub.id,
             suggested_score=ai_result.overall_score,
             criteria_scores=criteria_payload,
+            plagiarism_report=plag_report_payload,
             ai_feedback=ai_result.feedback_summary,
             status="flagged" if is_flagged else "pending",
             ai_model=settings.GEMINI_MODEL,
         )
-        # Add new draft grade to database session
         db.add(draft)
-    # If draft already exists, update its attributes
     else:
-        # Update suggested score
         draft.suggested_score = ai_result.overall_score
-        # Update criteria breakdown scores
         draft.criteria_scores = criteria_payload
-        # Update AI feedback summary
+        draft.plagiarism_report = plag_report_payload
         draft.ai_feedback = ai_result.feedback_summary
-        # Update draft status
         draft.status = "flagged" if is_flagged else "pending"
+        draft.ai_model = settings.GEMINI_MODEL
 
-    # Commit evaluation updates to local database
     db.commit()
-
-    # Sync to Supabase
-    # Begin try block to mirror evaluation results in Supabase
-    try:
-        # Call supabase_service to save evaluation results remotely
-        supabase_service.save_evaluation_results(
-            submission_id=sub.id,
-            overall_score=ai_result.overall_score,
-            similarity_score=sub.similarity_score,
-            ai_content_probability=sub.ai_content_probability,
-            web_plagiarism_score=sub.web_plagiarism_score,
-            web_sources=sub.web_sources or [],
-            criteria_scores=criteria_payload,
-            ai_feedback=ai_result.feedback_summary,
-            is_flagged=is_flagged,
-        )
-    # Catch any exceptions during Supabase evaluation sync
-    except Exception as e:
-        # Log warning notice for remote evaluation save error
-        logger.warning(f"Supabase evaluation save error: {e}")
 
     # Return refreshed submission review detail response
     return get_submission_review_detail(submission_id=sub.id, db=db)

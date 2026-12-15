@@ -781,7 +781,14 @@ def run_evaluation_batch_logic(
                 evaluated_count += 1
                 continue
 
-            # STEP 2 Rule 3: Gemini autograding with pure arithmetic
+            # STEP 2 Rule 3: Gemini autograding with pure arithmetic & 3-way integrity audit
+            peer_corpus_items = [
+                f"Peer Entry #{p_idx + 1} (id={p_item['id']}):\n{(p_item.get('text') or '')[:2500]}"
+                for p_idx, p_item in enumerate(batch_sub_dicts)
+                if p_item.get("id") != sub.id and (p_item.get("text") or "").strip()
+            ]
+            peer_corpus_text = "\n---\n".join(peer_corpus_items[:6]) if peer_corpus_items else None
+
             eval_dict = gemini_service.evaluate_with_phase5_prompt(
                 submission_text=extracted_text,
                 rubric_criteria=rubric_criteria_list,
@@ -790,6 +797,7 @@ def run_evaluation_batch_logic(
                 filename=sub.file_name or "submission.txt",
                 file_format=sub.file_name.split(".")[-1] if "." in (sub.file_name or "") else "text",
                 max_score=assign_max_score,
+                peer_submissions_context=peer_corpus_text,
             )
 
             # Check if Gemini grading failed or returned invalid JSON
@@ -840,12 +848,41 @@ def run_evaluation_batch_logic(
                 for c in eval_dict.get("criteria_evaluations", [])
             ]
 
-            # Plagiarism and AI metrics: compute for real, or None (N/A)
+            # Real computed AI/Web/Peer integrity metrics (or None if unavailable)
+            ai_pct = eval_dict.get("ai_plagiarism_percentage")
+            web_pct = eval_dict.get("web_plagiarism_percentage")
+            web_sources = eval_dict.get("web_sources") or []
+            peer_plag_words = eval_dict.get("peer_plagiarised_words") or []
+            ai_plag_words = eval_dict.get("ai_plagiarised_words") or []
+            combined_plag_words = list(dict.fromkeys([*peer_plag_words, *ai_plag_words]))
+
+            effective_peer_sim = sim_score
+            if (
+                effective_peer_sim is None
+                and not is_dup
+                and len(peer_corpus_items) >= 1
+                and len(extracted_text.split()) >= 50
+                and eval_dict.get("peer_plagiarism_percentage") is not None
+            ):
+                effective_peer_sim = round(max(0.0, min(100.0, float(eval_dict["peer_plagiarism_percentage"]))), 2)
+
+            flagged_matches = (
+                ["Duplicate upload"]
+                if is_dup
+                else ([] if effective_peer_sim is None or effective_peer_sim < 75.0 else [f"Peer match ({effective_peer_sim}%)"])
+            )
+            if combined_plag_words:
+                flagged_matches.extend(combined_plag_words[:10])
+
             plagiarism_payload = {
-                "peer_to_peer_score": sim_score,
-                "public_source_score": None,
-                "ai_probability": None,
-                "flagged_matches": ["Duplicate upload"] if is_dup else ([] if sim_score is None or sim_score < 75.0 else [f"Peer match ({sim_score}%)"]),
+                "peer_to_peer_score": effective_peer_sim,
+                "public_source_score": web_pct,
+                "ai_probability": ai_pct,
+                "ai_likelihood_rating": eval_dict.get("ai_likelihood_rating"),
+                "ai_plagiarised_words": ai_plag_words,
+                "peer_plagiarised_words": peer_plag_words,
+                "plagiarised_words": combined_plag_words,
+                "flagged_matches": flagged_matches,
                 "routing_reasons": eval_dict.get("routing_reasons", []),
             }
 
@@ -861,9 +898,10 @@ def run_evaluation_batch_logic(
 
             # Update submission record
             sub.status = "completed"
-            sub.similarity_score = sim_score
-            sub.ai_content_probability = None
-            sub.web_plagiarism_score = None
+            sub.similarity_score = effective_peer_sim
+            sub.ai_content_probability = ai_pct
+            sub.web_plagiarism_score = web_pct
+            sub.web_sources = web_sources
             db.commit()
 
             # Increment evaluated submissions counter

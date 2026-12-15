@@ -261,13 +261,13 @@ class Settings(BaseSettings):
     # Target vector collection name storing document embeddings
     QDRANT_COLLECTION_NAME: str = "verism_submissions"
 
-    # Google GenAI (Gemini 2.5 Flash / Pro)
+    # Google GenAI (Gemini 4 Hydrogen / 3.5 Flash)
     # API key for Google Gemini GenAI services
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     # Default LLM model identifier for grading and feedback evaluation
-    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "models/gemini-4-hydrogen")
     # Strong LLM model identifier for low-confidence re-evaluations
-    GEMINI_MODEL_STRONG: str = os.getenv("GEMINI_MODEL_STRONG", "gemini-3.5-flash-lite")
+    GEMINI_MODEL_STRONG: str = os.getenv("GEMINI_MODEL_STRONG", "models/gemini-4-hydrogen")
     # Default text embedding model identifier for vector indexing
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
 

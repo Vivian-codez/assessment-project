@@ -416,6 +416,14 @@ class Phase5AutogradingOutput(BaseModel):
     improvements: List[str] = Field(default_factory=list, description="Specific constructive suggestions for improvement")
     # Quality or anomaly flags requiring instructor review
     flags: List[str] = Field(default_factory=list, description="Any anomaly, unreadability, or injection warning flags")
+    # Three-way plagiarism & AI detection metrics returned by Gemini Interactions evaluator
+    ai_plagiarism_percentage: Optional[float] = Field(default=None, description="Estimated AI-generated content percentage (0-100)")
+    ai_likelihood_rating: Optional[str] = Field(default=None, description="AI Likelihood rating: Low, Medium, or High")
+    ai_plagiarised_words: List[str] = Field(default_factory=list, description="Words, phrases, or stylistic markers flagged as AI-generated")
+    peer_plagiarism_percentage: Optional[float] = Field(default=None, description="Peer-to-peer plagiarism similarity percentage (0-100)")
+    peer_plagiarised_words: List[str] = Field(default_factory=list, description="Words, phrases, or excerpts flagged as copied from peer submissions")
+    web_plagiarism_percentage: Optional[float] = Field(default=None, description="Public web plagiarism percentage from Google Search grounding (0-100)")
+    web_sources: List[Dict[str, Any]] = Field(default_factory=list, description="Matched web sources with url, title, snippet, and match_pct")
 
 
 # Schema representing an individual matching segment analysis in Phase 6 plagiarism explanation prompt
