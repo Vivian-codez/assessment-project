@@ -68,7 +68,7 @@ jobs:
           # Cryptographic session secret key for JWT verification tests
           SECRET_KEY: "ci-test-secret-key-for-automated-verification-32ch"
           # Database connection string using local in-memory SQLite for test speed
-          DATABASE_URL: "sqlite:///./ci_test.db"
+          DATABASE_URL: "sqlite:///:memory:"
           # Fallback Gemini API test key
           GEMINI_API_KEY: "ci-dummy-gemini-key-for-test-mocking"
           # Disable Supabase remote syncing in CI environment

@@ -24,8 +24,8 @@ from typing import Generator, Dict, Any, Callable
 from sqlalchemy import create_engine, event, text
 # Import SQLAlchemy ORM constructs: declarative_base, sessionmaker, and Session type
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
-# Import QueuePool for resilient thread-safe connection pooling
-from sqlalchemy.pool import QueuePool
+# Import QueuePool and StaticPool for resilient thread-safe connection pooling
+from sqlalchemy.pool import QueuePool, StaticPool
 # Import standard SQLAlchemy database operational exceptions
 from sqlalchemy.exc import (
     OperationalError,
@@ -212,35 +212,29 @@ if db_url.startswith("postgresql://"):
 
 # Configure SQLite engine exclusively for isolated local unit tests
 if is_sqlite:
-    # Connect arguments for SQLite
     sqlite_connect_args = {
-        # Allow multi-threaded access in test runners
         "check_same_thread": False,
-        # Timeout waiting for locks in seconds
         "timeout": 30,
     }
-    # Create test SQLite engine
-    engine = create_engine(
-        # Database URL string
-        db_url,
-        # Pool size for tests
-        poolclass=QueuePool,
-        # Maximum pool size
-        pool_size=settings.DB_POOL_SIZE,
-        # Maximum overflow connections
-        max_overflow=settings.DB_MAX_OVERFLOW,
-        # Connection recycling lifetime
-        pool_recycle=settings.DB_POOL_RECYCLE,
-        # Pre-ping connection check
-        pool_pre_ping=settings.DB_POOL_PRE_PING,
-        # Checkout timeout in seconds
-        pool_timeout=settings.DB_POOL_TIMEOUT,
-        # Connect arguments dictionary
-        connect_args=sqlite_connect_args,
-        # Disable verbose SQL query echoing
-        echo=False,
-    )
-    # Attach pool observability listeners
+    if ":memory:" in db_url:
+        engine = create_engine(
+            db_url,
+            poolclass=StaticPool,
+            connect_args=sqlite_connect_args,
+            echo=False,
+        )
+    else:
+        engine = create_engine(
+            db_url,
+            poolclass=QueuePool,
+            pool_size=settings.DB_POOL_SIZE,
+            max_overflow=settings.DB_MAX_OVERFLOW,
+            pool_recycle=settings.DB_POOL_RECYCLE,
+            pool_pre_ping=settings.DB_POOL_PRE_PING,
+            pool_timeout=settings.DB_POOL_TIMEOUT,
+            connect_args=sqlite_connect_args,
+            echo=False,
+        )
     _attach_pool_listeners(engine)
 # Configure production-ready PostgreSQL connection engine
 else:
@@ -346,10 +340,11 @@ def get_db_pool_status() -> Dict[str, Any]:
     """
     # Access underlying pool instance
     pool = engine.pool
-    # Measure pool size safely
+    # Measure pool size safely (StaticPool returns 0 for size(); report configured capacity as baseline)
     try:
         # Call size method or read attribute
-        size = pool.size() if callable(getattr(pool, "size", None)) else getattr(pool, "_pool_size", 0)
+        raw_size = pool.size() if callable(getattr(pool, "size", None)) else getattr(pool, "_pool_size", 0)
+        size = raw_size if raw_size and raw_size > 0 else settings.DB_POOL_SIZE
     # Catch attribute exceptions
     except Exception:
         # Fall back to configured setting

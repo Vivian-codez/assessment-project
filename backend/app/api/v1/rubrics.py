@@ -15,12 +15,12 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 # Import get_db dependency providing an active database session
 from app.core.database import get_db
-# Import Supabase client singleton for optional cloud sync
-from app.core.supabase import supabase
 # Import application logger for debugging and operational notices
 from app.core.logging import logger
 # Import Rubric and RubricCriterion database models
 from app.models.rubric import Rubric, RubricCriterion
+# Import shared rubric total marks utilities
+from app.services.rubric_utils import compute_rubric_total_marks, get_criterion_max_points
 # Import Course database model
 from app.models.course import Course
 # Import Classroom database model
@@ -106,8 +106,8 @@ def _format_criterion(crit: RubricCriterion) -> RubricCriterionSchema:
 def _format_rubric(rubric: Rubric) -> RubricResponse:
     # Resolve rubric title checking title then name fallback
     title = rubric.title or rubric.name or "Untitled Rubric"
-    # Resolve total marks checking total_marks then total_max_score fallback
-    total_marks = float(rubric.total_marks if rubric.total_marks is not None else (rubric.total_max_score or 100.0))
+    # Resolve total marks strictly from rubric criteria & rubric record (avoid blind 100 fallback)
+    total_marks = compute_rubric_total_marks(rubric) or 0.0
     # Format each criterion model in rubric criteria relationship
     criteria = [_format_criterion(c) for c in (rubric.criteria or [])]
 
@@ -151,169 +151,69 @@ def create_rubric(
     # Resolve target cohort ID checking classroom_id then course_id
     target_id = payload.classroom_id or payload.course_id
 
-    # Compute total marks
-    # Extract total marks from payload fields
-    total_marks = payload.total_marks or payload.total_max_score or 0.0
-    # Check if total marks is zero but criteria were supplied
-    if not total_marks and payload.criteria:
-        # Initialize running cumulative marks counter
-        calc_total = 0.0
-        # Iterate over criteria in payload
-        for c in payload.criteria:
-            # Check if max_points was explicitly specified
-            if c.max_points is not None:
-                # Add max_points to running total
-                calc_total += c.max_points
-            # Check if levels were supplied
-            elif c.levels:
-                # Add highest tier point value to running total
-                calc_total += max((float(l.points) for l in c.levels), default=4.0)
-            # Check if max_score was specified
-            elif c.max_score is not None:
-                # Add max_score to running total
-                calc_total += c.max_score
-            # Fallback default point value
-            else:
-                # Add default 4 points to running total
-                calc_total += 4.0
-        # Assign calculated sum to total_marks
-        total_marks = calc_total
+    # Compute total marks strictly from rubric criteria and explicit total
+    explicit_total = payload.total_marks if payload.total_marks and payload.total_marks > 0 else (
+        payload.total_max_score if payload.total_max_score and payload.total_max_score > 0 else None
+    )
+    criteria_sum = sum(get_criterion_max_points(c) for c in (payload.criteria or []))
+    if criteria_sum > 0 and (explicit_total is None or (explicit_total == 100.0 and criteria_sum != 100.0)):
+        total_marks = round(criteria_sum, 2)
+    elif explicit_total is not None:
+        total_marks = round(float(explicit_total), 2)
+    else:
+        total_marks = round(criteria_sum, 2)
 
     # Generate unique UUID string identifier for rubric
     rubric_id = str(uuid.uuid4())
 
     # Instantiate new Rubric database model
     new_rubric = Rubric(
-        # Set rubric ID
         id=rubric_id,
-        # Set title
         title=title,
-        # Set name
         name=title,
-        # Set classroom foreign key
         classroom_id=target_id,
-        # Set course foreign key
         course_id=target_id,
-        # Set total marks
         total_marks=total_marks,
-        # Set total max score
         total_max_score=total_marks,
     )
-    # Stage new rubric entity into database session
     db.add(new_rubric)
 
     # Iterate over criteria payloads with sequence index
     for idx, c in enumerate(payload.criteria or []):
-        # Generate unique UUID string for criterion
         crit_id = str(uuid.uuid4())
-        # Resolve criterion display name
         crit_name = (c.criterion_name or c.name or f"Criterion {idx + 1}").strip()
-        # Serialize levels into dictionary list
         levels_data = [
-            # Check for model_dump or dict methods on level object
             lvl.model_dump() if hasattr(lvl, "model_dump") else (lvl.dict() if hasattr(lvl, "dict") else lvl)
-            # Iterate through criterion levels
             for lvl in (c.levels or [])
         ]
 
-        # Check if max_points was provided
-        if c.max_points is not None:
-            # Cast max_points to float
+        if c.max_points is not None and float(c.max_points) > 0:
             max_pts = float(c.max_points)
-        # Check if levels data was provided
         elif levels_data:
-            # Resolve max point value across levels
-            max_pts = max((float(l.get("points", 0.0)) for l in levels_data), default=4.0)
-        # Check if max_score was provided
-        elif c.max_score is not None:
-            # Cast max_score to float
+            max_pts = max((float(l.get("points", 0.0)) for l in levels_data), default=0.0)
+        elif c.max_score is not None and float(c.max_score) > 0:
             max_pts = float(c.max_score)
-        # Fallback default
         else:
-            # Assign default 4.0 points
             max_pts = 4.0
 
-        # Instantiate new RubricCriterion database model
         new_crit = RubricCriterion(
-            # Set criterion ID
             id=crit_id,
-            # Link to parent rubric ID
             rubric_id=rubric_id,
-            # Set criterion name
             criterion_name=crit_name,
-            # Set display name
             name=crit_name,
-            # Set description text
             description=c.description or "",
-            # Set weight percentage
             weight=float(c.weight if c.weight is not None else 25.0),
-            # Set max points
             max_points=max_pts,
-            # Set max score
             max_score=max_pts,
-            # Set order index from payload or sequence index
             order_index=c.order_index if c.order_index is not None else idx,
-            # Store levels JSON dictionary
             levels=levels_data,
         )
-        # Stage criterion entity in database session
         db.add(new_crit)
 
     # Commit all rubric and criteria entities to PostgreSQL
     db.commit()
-    # Refresh rubric instance from database
     db.refresh(new_rubric)
 
-    # Optional cloud sync if enabled
-    if settings.USE_SUPABASE:
-        # Wrap Supabase sync in try-except block
-        try:
-            # Upsert rubric record into Supabase rubrics table
-            supabase.table("rubrics").upsert({
-                # Set rubric ID
-                "id": rubric_id,
-                # Set title
-                "title": title,
-                # Set name
-                "name": title,
-                # Set classroom ID
-                "classroom_id": target_id,
-                # Set course ID
-                "course_id": target_id,
-                # Set total marks
-                "total_marks": total_marks,
-                # Set total max score
-                "total_max_score": total_marks,
-            }).execute()
-            # Iterate through each created criterion model
-            for crit in new_rubric.criteria:
-                # Upsert criterion record into Supabase rubric_criteria table
-                supabase.table("rubric_criteria").upsert({
-                    # Set criterion ID
-                    "id": crit.id,
-                    # Set parent rubric ID
-                    "rubric_id": rubric_id,
-                    # Set criterion name
-                    "criterion_name": crit.criterion_name,
-                    # Set display name
-                    "name": crit.name,
-                    # Set description
-                    "description": crit.description,
-                    # Set max points
-                    "max_points": crit.max_points,
-                    # Set max score
-                    "max_score": crit.max_score,
-                    # Set sequence order index
-                    "order_index": crit.order_index,
-                    # Set levels JSON
-                    "levels": crit.levels,
-                }).execute()
-        # Catch synchronization errors
-        except Exception as e:
-            # Log warning message on cloud sync notice
-            logger.warning(f"Cloud rubric sync notice: {e}")
-
-    # Return formatted RubricResponse schema instance
     return _format_rubric(new_rubric)
 
 
@@ -394,7 +294,12 @@ async def upload_rubric_file(
     # Use Gemini rubric parser to parse criteria from file content
     parsed_rubric = gemini_service.parse_rubric_document(extracted_text, filename)
 
-    total_marks = parsed_rubric.total_marks or 100.0
+    # Compute total marks from parsed criteria levels first before trusting parsed_rubric.total_marks
+    parsed_criteria_sum = sum(
+        max((float(lvl.points) for lvl in c_def.levels), default=0.0)
+        for c_def in parsed_rubric.criteria
+    )
+    total_marks = parsed_criteria_sum if parsed_criteria_sum > 0 else (parsed_rubric.total_marks or 0.0)
     rubric_id = str(uuid.uuid4())
 
     new_rubric = Rubric(
@@ -451,99 +356,40 @@ def list_rubrics(
     """Retrieve all rubrics, optionally filtered by classroom or course ID."""
     # Resolve target cohort ID from classroom_id or course_id
     target_id = classroom_id or course_id
-    # Construct base query targeting Rubric database model
-    query = db.query(Rubric)
+    # Construct base query targeting active (non-deleted) Rubric records
+    query = db.query(Rubric).filter(Rubric.deleted_at.is_(None))
     # Check if target cohort filter was supplied
     if target_id:
-        # Filter rubrics matching classroom_id or course_id
         query = query.filter(
-            # Match classroom or course foreign keys
             (Rubric.classroom_id == target_id) | (Rubric.course_id == target_id)
         )
-    # Execute query ordering records by creation timestamp descending
     rubrics = query.order_by(Rubric.created_at.desc()).all()
 
-    # Optional cloud sync fallback if local DB has none and cloud active
-    if not rubrics and settings.USE_SUPABASE:
-        # Wrap Supabase query in try block
-        try:
-            # Initialize select query on Supabase rubrics table
-            q = supabase.table("rubrics").select("*")
-            # Apply cohort filter if provided
-            if target_id:
-                # Add or filter on classroom_id and course_id
-                q = q.or_(f"classroom_id.eq.{target_id},course_id.eq.{target_id}")
-            # Execute query ordering by created_at descending
-            res = q.order("created_at", desc=True).execute()
-            # Iterate through fetched rubric records
-            for r_row in (res.data or []):
-                # Instantiate new Rubric model from cloud record
-                new_r = Rubric(
-                    # Set rubric ID
-                    id=str(r_row["id"]),
-                    # Set title
-                    title=r_row.get("title") or r_row.get("name"),
-                    # Set name
-                    name=r_row.get("name") or r_row.get("title"),
-                    # Set classroom ID
-                    classroom_id=r_row.get("classroom_id"),
-                    # Set course ID
-                    course_id=r_row.get("course_id"),
-                    # Set total marks float
-                    total_marks=float(r_row.get("total_marks") or r_row.get("total_max_score") or 0.0),
-                    # Set total max score float
-                    total_max_score=float(r_row.get("total_max_score") or r_row.get("total_marks") or 100.0),
-                )
-                # Stage rubric entity in database session
-                db.add(new_r)
-                # Append to local list
-                rubrics.append(new_r)
-            # Commit synchronized rubrics to local PostgreSQL database
-            db.commit()
-        # Catch query errors
-        except Exception as e:
-            # Log debug notification regarding cloud sync fallback
-            logger.debug(f"Cloud rubric sync fallback notice: {e}")
-
-    # Return list of formatted RubricResponse schema representations
     return [_format_rubric(r) for r in rubrics]
 
 
 # HTTP GET route handler returning specific rubric by ID
 @router.get("/{rubric_id}", response_model=RubricResponse)
 def get_rubric(
-    # Rubric ID string extracted from URL path parameter
     rubric_id: str,
-    # Inject active SQLAlchemy database session dependency
     db: Session = Depends(get_db),
-    # Require authenticated instructor dependency
     current_instructor: Instructor = Depends(get_current_instructor),
 ):
-    # Route docstring describing rubric detail retrieval
     """Retrieve a matrix rubric and all its criteria with level descriptions."""
-    # Query database for Rubric matching rubric_id
-    r = db.query(Rubric).filter(Rubric.id == rubric_id).first()
-    # Check if rubric was not found
+    r = db.query(Rubric).filter(Rubric.id == rubric_id, Rubric.deleted_at.is_(None)).first()
     if not r:
-        # Raise HTTP 404 Not Found exception
         raise HTTPException(status_code=404, detail="Rubric not found")
-    # Return formatted RubricResponse schema
     return _format_rubric(r)
 
 
 # HTTP GET route handler returning rubrics for a specific course (compatibility route)
 @router.get("/courses/{course_id}/rubrics", response_model=List[RubricResponse])
 def get_course_rubrics(
-    # Course ID string extracted from URL path parameter
     course_id: str,
-    # Inject active SQLAlchemy database session dependency
     db: Session = Depends(get_db),
-    # Require authenticated instructor dependency
     current_instructor: Instructor = Depends(get_current_instructor),
 ):
-    # Route docstring describing course rubrics alias
     """Retrieve all rubrics for a given course or classroom (backward compatibility)."""
-    # Delegate to list_rubrics handler with course ID
     return list_rubrics(classroom_id=course_id, course_id=course_id, db=db, current_instructor=current_instructor)
 
 
@@ -555,12 +401,10 @@ def delete_rubric(
     current_instructor: Instructor = Depends(get_current_instructor),
 ):
     """Delete a rubric and cleanly decouple associated assignments and criteria."""
-    # Query database for target Rubric
-    r = db.query(Rubric).filter(Rubric.id == rubric_id).first()
+    r = db.query(Rubric).filter(Rubric.id == rubric_id, Rubric.deleted_at.is_(None)).first()
     if not r:
         raise HTTPException(status_code=404, detail="Rubric not found")
 
-    # Validate ownership if linked to a classroom or course
     if r.classroom_id:
         from app.models.classroom import Classroom
         cl = db.query(Classroom).filter(Classroom.id == r.classroom_id).first()
@@ -572,22 +416,12 @@ def delete_rubric(
         if crs and crs.instructor_id and current_instructor and current_instructor.id and crs.instructor_id != current_instructor.id:
             raise HTTPException(status_code=403, detail="You do not have permission to delete this rubric.")
 
-    # Cleanly detach any assignments referencing this rubric to prevent foreign key errors
     from app.models.assignment import Assignment
     linked_assignments = db.query(Assignment).filter(Assignment.rubric_id == rubric_id).all()
     for assign in linked_assignments:
         assign.rubric_id = None
 
-    # Delete rubric entity from database session (cascades to criteria)
     db.delete(r)
     db.commit()
-
-    # Check if cloud Supabase synchronization is active
-    if settings.USE_SUPABASE:
-        try:
-            supabase.table("rubric_criteria").delete().eq("rubric_id", rubric_id).execute()
-            supabase.table("rubrics").delete().eq("id", rubric_id).execute()
-        except Exception as e:
-            logger.warning(f"Cloud rubric delete notice: {e}")
 
     return None

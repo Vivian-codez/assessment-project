@@ -77,187 +77,43 @@ router = APIRouter(tags=["Submissions"])
 
 # Define function to ensure assignment exists
 def _ensure_assignment_exists(db: Session, assignment_id: str) -> Optional[Assignment]:
-    """Ensure assignment exists in local DB, checking and replicating from Supabase if needed."""
-    # Begin try block to execute operations safely
+    """Ensure active (non-deleted) assignment exists in PostgreSQL."""
     try:
-        # Set assignment to db.query(Assignment).filter(Assignment.id == assignment_id).first()
-        assignment = db.query(Assignment).filter(Assignment.id == assignment_id).first()
-        # Verify condition: assignment
+        assignment = db.query(Assignment).filter(
+            Assignment.id == assignment_id,
+            Assignment.deleted_at.is_(None),
+        ).first()
         if assignment:
-            # Return result: assignment
             return assignment
 
-        # Import supabase from app.core.supabase
-        from app.core.supabase import supabase
-        # Import Course from app.models.course
-        from app.models.course import Course
-        # Set res to supabase.table("assignments").select("*").eq("id", assignment_id).execute()
-        res = supabase.table("assignments").select("*").eq("id", assignment_id).execute()
-        # Verify condition: res.data
-        if res.data:
-            # Set a_data to res.data[0]
-            a_data = res.data[0]
-            # Set course_id to a_data["course_id"]
-            course_id = a_data["course_id"]
-            # Set course to db.query(Course).filter(Course.id == course_id).first()
-            course = db.query(Course).filter(Course.id == course_id).first()
-            # Verify condition: not course
-            if not course:
-                # Set c_res to supabase.table("courses").select("*").eq("id", course_id).execute()
-                c_res = supabase.table("courses").select("*").eq("id", course_id).execute()
-                # Verify condition: c_res.data
-                if c_res.data:
-                    # Set c_data to c_res.data[0]
-                    c_data = c_res.data[0]
-                    # Set course to Course(
-                    course = Course(
-                        # Execute statement: id=c_data["id"]
-                        id=c_data["id"],
-                        # Execute statement: name=c_data["name"]
-                        name=c_data["name"],
-                        # Execute statement: code=c_data["code"]
-                        code=c_data["code"],
-                        # Execute statement: section=c_data.get("section", "A")
-                        section=c_data.get("section", "A"),
-                        # Execute statement: tone=c_data.get("tone", "lav")
-                        tone=c_data.get("tone", "lav"),
-                        # Execute statement: students_count=c_data.get("students_count", 0)
-                        students_count=c_data.get("students_count", 0),
-                        # Execute statement: instructor_id=c_data.get("instructor_id")
-                        instructor_id=c_data.get("instructor_id"),
-                    # Execute statement: )
-                    )
-                    # Add entity record to database session
-                    db.add(course)
-                    # Commit transaction modifications to local database
-                    db.commit()
-            # Set assignment to Assignment(
-            assignment = Assignment(
-                # Execute statement: id=a_data["id"]
-                id=a_data["id"],
-                # Execute statement: course_id=course_id
-                course_id=course_id,
-                # Execute statement: title=a_data["title"]
-                title=a_data["title"],
-                # Execute statement: description=a_data.get("description")
-                description=a_data.get("description"),
-                # Execute statement: max_score=float(a_data.get("max_score", 100.0))
-                max_score=float(a_data.get("max_score", 100.0)),
-                # Execute statement: rubric_id=a_data.get("rubric_id")
-                rubric_id=a_data.get("rubric_id"),
-                # Execute statement: reference_assignment_text=a_data.get("reference_assignment_text")
-                reference_assignment_text=a_data.get("reference_assignment_text"),
-            # Execute statement: )
-            )
-            # Add entity record to database session
-            db.add(assignment)
-            # Commit transaction modifications to local database
-            db.commit()
-            # Execute statement: db.refresh(assignment)
-            db.refresh(assignment)
-            # Return result: assignment
-            return assignment
-    # Catch and handle exception: except Exception as e
-    except Exception as e:
-        # Log warning notice message to runtime logger
-        logger.warning(f"Supabase assignment lookup fallback notice: {e}")
+        # If assignment was explicitly soft-deleted, do NOT resurrect it
+        soft_deleted = db.query(Assignment).filter(
+            Assignment.id == assignment_id,
+            Assignment.deleted_at.isnot(None),
+        ).first()
+        if soft_deleted:
+            return None
 
-    # Dynamic fallback if not found anywhere: create the assignment so uploads never get rejected
-    try:
-        # Import supabase from app.core.supabase
-        from app.core.supabase import supabase
-        # Import Course from app.models.course
         from app.models.course import Course
-        # Set course to db.query(Course).first()
-        course = db.query(Course).first()
-        # Verify condition: not course
+        course = db.query(Course).filter(Course.deleted_at.is_(None)).first()
         if not course:
-            # Do not auto-generate mock courses; require explicit teacher creation
             logger.warning("No existing course found during assignment lookup fallback; skipping auto-course generation.")
             return None
 
-        # Pre-sync course to Supabase
-        try:
-            # Set c_chk to supabase.table("courses").select("id").eq("id", course.id).execute()
-            c_chk = supabase.table("courses").select("id").eq("id", course.id).execute()
-            # Verify condition: not c_chk.data
-            if not c_chk.data:
-                # Execute statement: supabase.table("courses").insert({
-                supabase.table("courses").insert({
-                    # Execute statement: "id": course.id
-                    "id": course.id,
-                    # Execute statement: "name": course.name
-                    "name": course.name,
-                    # Execute statement: "code": course.code
-                    "code": course.code,
-                    # Execute statement: "section": course.section or "A"
-                    "section": course.section or "A",
-                    # Execute statement: "tone": getattr(course, "tone", "lav")
-                    "tone": getattr(course, "tone", "lav"),
-                    # Execute statement: "students_count": getattr(course, "students_count", 0)
-                    "students_count": getattr(course, "students_count", 0),
-                # Execute statement: }).execute()
-                }).execute()
-        # Catch and handle exception: except Exception
-        except Exception:
-            # Placeholder pass statement
-            pass
-
-        # Set assignment to Assignment(
         assignment = Assignment(
-            # Execute statement: id=assignment_id
             id=assignment_id,
-            # Execute statement: course_id=course.id
             course_id=course.id,
-            # Execute statement: title=f"Assignment {assignment_id}"
             title=f"Assignment {assignment_id}",
-            # Execute statement: description="Active student assignment and reference solution."
             description="Active student assignment and reference solution.",
-            # Execute statement: max_score=100.0
             max_score=100.0,
-            # Execute statement: reference_assignment_text="Benchmark Reference Solution: Students must implement accurate algorithmic models, clean functional modularity, robust boundary test coverage, and comprehensive runtime complexity analysis."
             reference_assignment_text="Benchmark Reference Solution: Students must implement accurate algorithmic models, clean functional modularity, robust boundary test coverage, and comprehensive runtime complexity analysis.",
-        # Execute statement: )
         )
-        # Add entity record to database session
         db.add(assignment)
-        # Commit transaction modifications to local database
         db.commit()
-        # Execute statement: db.refresh(assignment)
         db.refresh(assignment)
-
-        # Upsert into Supabase
-        try:
-            # Execute statement: supabase.table("assignments").upsert({
-            supabase.table("assignments").upsert({
-                # Execute statement: "id": assignment.id
-                "id": assignment.id,
-                # Execute statement: "course_id": assignment.course_id
-                "course_id": assignment.course_id,
-                # Execute statement: "title": assignment.title
-                "title": assignment.title,
-                # Execute statement: "description": assignment.description
-                "description": assignment.description,
-                # Execute statement: "max_score": assignment.max_score
-                "max_score": assignment.max_score,
-                # Execute statement: "reference_assignment_text": assignment.reference_assignment_text
-                "reference_assignment_text": assignment.reference_assignment_text,
-            # Execute statement: }).execute()
-            }).execute()
-            # Log informational message to runtime logger
-            logger.info(f"Auto-created and synchronized assignment {assignment_id} to Supabase on upload.")
-        # Catch and handle exception: except Exception as sb_err
-        except Exception as sb_err:
-            # Log warning notice message to runtime logger
-            logger.warning(f"Supabase upload auto-assignment sync notice: {sb_err}")
-
-        # Return result: assignment
         return assignment
-    # Catch and handle exception: except Exception as create_err
     except Exception as create_err:
-        # Log error notice message to runtime logger
-        logger.error(f"Failed to auto-create assignment {assignment_id} on upload: {create_err}")
-        # Return result: None
+        logger.error(f"Failed to resolve assignment {assignment_id}: {create_err}")
         return None
 
 
@@ -285,10 +141,13 @@ def _create_single_submission(
 
     and persist with FERPA encryption.
     """
-    # Duplicate check for files
+    # Duplicate check for files (excluding soft-deleted submissions)
     import hashlib
     content_hash = hashlib.sha256(content).hexdigest() if content else ""
-    existing_subs = db.query(Submission).filter(Submission.assignment_id == assignment_id).all()
+    existing_subs = db.query(Submission).filter(
+        Submission.assignment_id == assignment_id,
+        Submission.deleted_at.is_(None),
+    ).all()
     for es in existing_subs:
         if es.file_name == filename and content:
             if es.file_path and os.path.exists(es.file_path):
@@ -862,79 +721,13 @@ async def batch_upload_classroom_assignment(
 
     # 4. Batch insert into database and synchronize to Supabase
     try:
-        # Commit transaction modifications to local database
         db.commit()
-    # Catch and handle exception: except Exception as db_err
     except Exception as db_err:
-        # Rollback database transaction on error
         db.rollback()
-        # Log error notice message to runtime logger
         logger.error(f"Database commit error for batch submissions: {db_err}")
-        # Raise error condition: HTTPException(status_code=500, detail="Database persistence error during batch upload")
         raise HTTPException(status_code=500, detail="Database persistence error during batch upload")
 
-    # Begin try block to execute operations safely
-    try:
-        # Import supabase from app.core.supabase
-        from app.core.supabase import supabase
-        # Set supabase_records to [
-        supabase_records = [
-            # Execute statement: {
-            {
-                # Execute statement: "id": s.id
-                "id": s.id,
-                # Execute statement: "classroom_id": s.classroom_id
-                "classroom_id": s.classroom_id,
-                # Execute statement: "assignment_id": s.assignment_id
-                "assignment_id": s.assignment_id,
-                # Execute statement: "student_id": s.student_id
-                "student_id": s.student_id,
-                # Execute statement: "student_name_encrypted": s.student_name_encrypted
-                "student_name_encrypted": s.student_name_encrypted,
-                # Execute statement: "student_roll_encrypted": s.student_roll_encrypted
-                "student_roll_encrypted": s.student_roll_encrypted,
-                # Execute statement: "student_email_encrypted": s.student_email_encrypted
-                "student_email_encrypted": s.student_email_encrypted,
-                # Execute statement: "file_name": s.file_name
-                "file_name": s.file_name,
-                # Execute statement: "file_path": s.file_path
-                "file_path": s.file_path,
-                # Execute statement: "file_url": s.file_url
-                "file_url": s.file_url,
-                # Execute statement: "file_type": s.file_type
-                "file_type": s.file_type,
-                # Execute statement: "extracted_text": s.extracted_text
-                "extracted_text": s.extracted_text,
-                # Execute statement: "content": s.content or s.extracted_text or ""
-                "content": s.content or s.extracted_text or "",
-                # Execute statement: "file_content": s.file_content
-                "file_content": s.file_content,
-                # Execute statement: "similarity_score": 0.0
-                "similarity_score": 0.0,
-                # Execute statement: "ai_content_probability": 0.0
-                "ai_content_probability": 0.0,
-                # Execute statement: "web_plagiarism_score": 0.0
-                "web_plagiarism_score": 0.0,
-                # Execute statement: "web_sources": []
-                "web_sources": [],
-                # Execute statement: "status": s.status
-                "status": s.status,
-            # Execute statement: }
-            }
-            # Execute statement: for s in created_submissions
-            for s in created_submissions
-        # Execute statement: ]
-        ]
-        # Execute statement: supabase.table("submissions").upsert(supabase_records).execute()
-        supabase.table("submissions").upsert(supabase_records).execute()
-        # Log informational message to runtime logger
-        logger.info(f"Synchronized {len(supabase_records)} batch submissions to Supabase.")
-    # Catch and handle exception: except Exception as sb_err
-    except Exception as sb_err:
-        # Log warning notice message to runtime logger
-        logger.warning(f"Supabase submissions batch sync notice: {sb_err}")
-
-    # 5. Non-Blocking Enqueue via Celery Background Task (Redis broker)
+    # 5. Track batch job state (grades await teacher start)
     batch_job_id = f"job_{uuid.uuid4().hex[:12]}"
     # Set total_evaluable to len(queued_submission_ids)
     total_evaluable = len(queued_submission_ids)
@@ -1063,77 +856,12 @@ async def batch_upload_submissions(
             # Execute statement: created_submissions.append(sub)
             created_submissions.append(sub)
 
-    # Begin try block to execute operations safely
     try:
-        # Commit transaction modifications to local database
         db.commit()
-    # Catch and handle exception: except Exception as db_err
     except Exception as db_err:
-        # Rollback database transaction on error
         db.rollback()
-        # Log error notice message to runtime logger
         logger.error(f"Database commit error in batch upload: {db_err}")
-        # Raise error condition: HTTPException(status_code=500, detail="Database persistence error during batch upload")
         raise HTTPException(status_code=500, detail="Database persistence error during batch upload")
-
-    # Sync created submissions to Supabase database (storage & tables)
-    try:
-        # Import supabase from app.core.supabase
-        from app.core.supabase import supabase
-        # Set supabase_records to [
-        supabase_records = [
-            # Execute statement: {
-            {
-                # Execute statement: "id": s.id
-                "id": s.id,
-                # Execute statement: "assignment_id": s.assignment_id
-                "assignment_id": s.assignment_id,
-                # Execute statement: "student_name_encrypted": s.student_name_encrypted
-                "student_name_encrypted": s.student_name_encrypted,
-                # Execute statement: "student_roll_encrypted": s.student_roll_encrypted
-                "student_roll_encrypted": s.student_roll_encrypted,
-                # Execute statement: "student_email_encrypted": s.student_email_encrypted
-                "student_email_encrypted": s.student_email_encrypted,
-                # Execute statement: "file_name": s.file_name
-                "file_name": s.file_name,
-                # Execute statement: "file_path": s.file_path
-                "file_path": s.file_path,
-                # Execute statement: "file_url": s.file_url
-                "file_url": s.file_url,
-                # Execute statement: "file_type": s.file_type
-                "file_type": s.file_type,
-                # Execute statement: "extracted_text": s.extracted_text
-                "extracted_text": s.extracted_text,
-                # Execute statement: "content": s.content or s.extracted_text or ""
-                "content": s.content or s.extracted_text or "",
-                # Execute statement: "file_content": s.file_content
-                "file_content": s.file_content,
-                # Execute statement: "similarity_score": 0.0
-                "similarity_score": 0.0,
-                # Execute statement: "ai_content_probability": 0.0
-                "ai_content_probability": 0.0,
-                # Execute statement: "web_plagiarism_score": 0.0
-                "web_plagiarism_score": 0.0,
-                # Execute statement: "web_sources": []
-                "web_sources": [],
-                # Execute statement: "status": s.status
-                "status": s.status,
-            # Execute statement: }
-            }
-            # Execute statement: for s in created_submissions
-            for s in created_submissions
-        # Execute statement: ]
-        ]
-        # Verify condition: supabase_records
-        if supabase_records:
-            # Execute statement: supabase.table("submissions").upsert(supabase_records).execute()
-            supabase.table("submissions").upsert(supabase_records).execute()
-            # Log informational message to runtime logger
-            logger.info(f"Synchronized {len(supabase_records)} submissions with Supabase database.")
-    # Catch and handle exception: except Exception as e
-    except Exception as e:
-        # Log warning notice message to runtime logger
-        logger.warning(f"Supabase batch submission sync notice: {e}")
 
     # Record structured audit log event for compliance
     log_audit_event(
@@ -1255,67 +983,13 @@ async def upload_single_file_submission(
     # Execute statement: )
     )
 
-    # Begin try block to execute operations safely
     try:
-        # Commit transaction modifications to local database
         db.commit()
-        # Execute statement: db.refresh(sub)
         db.refresh(sub)
-    # Catch and handle exception: except Exception as db_err
     except Exception as db_err:
-        # Rollback database transaction on error
         db.rollback()
-        # Log error notice message to runtime logger
         logger.error(f"Database error saving submission: {db_err}")
-        # Raise error condition: HTTPException(status_code=500, detail="Database error persisting submission")
         raise HTTPException(status_code=500, detail="Database error persisting submission")
-
-    # Sync to Supabase
-    try:
-        # Import supabase from app.core.supabase
-        from app.core.supabase import supabase
-        # Execute statement: supabase.table("submissions").upsert({
-        supabase.table("submissions").upsert({
-            # Execute statement: "id": sub.id
-            "id": sub.id,
-            # Execute statement: "assignment_id": sub.assignment_id
-            "assignment_id": sub.assignment_id,
-            # Execute statement: "student_name_encrypted": sub.student_name_encrypted
-            "student_name_encrypted": sub.student_name_encrypted,
-            # Execute statement: "student_roll_encrypted": sub.student_roll_encrypted
-            "student_roll_encrypted": sub.student_roll_encrypted,
-            # Execute statement: "student_email_encrypted": sub.student_email_encrypted
-            "student_email_encrypted": sub.student_email_encrypted,
-            # Execute statement: "file_name": sub.file_name
-            "file_name": sub.file_name,
-            # Execute statement: "file_path": sub.file_path
-            "file_path": sub.file_path,
-            # Execute statement: "file_url": sub.file_url
-            "file_url": sub.file_url,
-            # Execute statement: "file_type": sub.file_type
-            "file_type": sub.file_type,
-            # Execute statement: "extracted_text": sub.extracted_text
-            "extracted_text": sub.extracted_text,
-            # Execute statement: "content": sub.content or sub.extracted_text or ""
-            "content": sub.content or sub.extracted_text or "",
-            # Execute statement: "file_content": sub.file_content
-            "file_content": sub.file_content,
-            # Execute statement: "similarity_score": 0.0
-            "similarity_score": 0.0,
-            # Execute statement: "ai_content_probability": 0.0
-            "ai_content_probability": 0.0,
-            # Execute statement: "web_plagiarism_score": 0.0
-            "web_plagiarism_score": 0.0,
-            # Execute statement: "web_sources": []
-            "web_sources": [],
-            # Execute statement: "status": sub.status
-            "status": sub.status,
-        # Execute statement: }).execute()
-        }).execute()
-    # Catch and handle exception: except Exception as e
-    except Exception as e:
-        # Log warning notice message to runtime logger
-        logger.warning(f"Supabase single file upload sync notice: {e}")
 
     # Return result: SubmissionResponse(
     return SubmissionResponse(
@@ -1430,7 +1104,10 @@ async def create_single_submission(
             # Check duplicate submission text
             text_to_check = (raw_text or "").strip()
             if text_to_check and len(text_to_check) > 30:
-                existing_dups = db.query(Submission).filter(Submission.assignment_id == assignment_id).all()
+                existing_dups = db.query(Submission).filter(
+                    Submission.assignment_id == assignment_id,
+                    Submission.deleted_at.is_(None),
+                ).all()
                 for es in existing_dups:
                     if (es.extracted_text and es.extracted_text.strip() == text_to_check) or (es.content and es.content.strip() == text_to_check):
                         raise HTTPException(
@@ -1490,7 +1167,10 @@ async def create_single_submission(
         # Check duplicate submission text
         text_to_check = (payload.extracted_text or "").strip()
         if text_to_check and len(text_to_check) > 30:
-            existing_dups = db.query(Submission).filter(Submission.assignment_id == assignment_id).all()
+            existing_dups = db.query(Submission).filter(
+                Submission.assignment_id == assignment_id,
+                Submission.deleted_at.is_(None),
+            ).all()
             for es in existing_dups:
                 if (es.extracted_text and es.extracted_text.strip() == text_to_check) or (es.content and es.content.strip() == text_to_check):
                     raise HTTPException(
@@ -1533,199 +1213,75 @@ async def create_single_submission(
         # Add entity record to database session
         db.add(sub)
 
-    # Begin try block to execute operations safely
     try:
-        # Commit transaction modifications to local database
         db.commit()
-        # Execute statement: db.refresh(sub)
         db.refresh(sub)
-    # Catch and handle exception: except Exception as db_err
     except Exception as db_err:
-        # Rollback database transaction on error
         db.rollback()
-        # Log error notice message to runtime logger
         logger.error(f"Database commit error for submission: {db_err}")
-        # Raise error condition: HTTPException(status_code=500, detail="Database error persisting submission")
         raise HTTPException(status_code=500, detail="Database error persisting submission")
-
-    # Sync to Supabase
-    try:
-        # Import supabase from app.core.supabase
-        from app.core.supabase import supabase
-        # Execute statement: supabase.table("submissions").upsert({
-        supabase.table("submissions").upsert({
-            # Execute statement: "id": sub.id
-            "id": sub.id,
-            # Execute statement: "assignment_id": sub.assignment_id
-            "assignment_id": sub.assignment_id,
-            # Execute statement: "student_name_encrypted": sub.student_name_encrypted
-            "student_name_encrypted": sub.student_name_encrypted,
-            # Execute statement: "student_roll_encrypted": sub.student_roll_encrypted
-            "student_roll_encrypted": sub.student_roll_encrypted,
-            # Execute statement: "student_email_encrypted": sub.student_email_encrypted
-            "student_email_encrypted": sub.student_email_encrypted,
-            # Execute statement: "file_name": sub.file_name
-            "file_name": sub.file_name,
-            # Execute statement: "file_path": sub.file_path
-            "file_path": sub.file_path,
-            # Execute statement: "file_url": sub.file_url
-            "file_url": sub.file_url,
-            # Execute statement: "file_type": sub.file_type
-            "file_type": sub.file_type,
-            # Execute statement: "extracted_text": sub.extracted_text
-            "extracted_text": sub.extracted_text,
-            # Execute statement: "content": sub.content or sub.extracted_text or ""
-            "content": sub.content or sub.extracted_text or "",
-            # Execute statement: "file_content": sub.file_content
-            "file_content": sub.file_content,
-            # Execute statement: "similarity_score": 0.0
-            "similarity_score": 0.0,
-            # Execute statement: "ai_content_probability": 0.0
-            "ai_content_probability": 0.0,
-            # Execute statement: "web_plagiarism_score": 0.0
-            "web_plagiarism_score": 0.0,
-            # Execute statement: "web_sources": []
-            "web_sources": [],
-            # Execute statement: "status": "pending"
-            "status": "pending",
-        # Execute statement: }).execute()
-        }).execute()
-    # Catch and handle exception: except Exception as e
-    except Exception as e:
-        # Log warning notice message to runtime logger
-        logger.warning(f"Supabase single submission sync notice: {e}")
 
     # Record structured audit log event for compliance
     log_audit_event(
-        # Execute statement: actor=instructor.name
         actor=instructor.name,
-        # Execute statement: action="CREATE_SUBMISSION"
         action="CREATE_SUBMISSION",
-        # Execute statement: entity="Submission"
         entity="Submission",
-        # Execute statement: entity_id=sub.id
         entity_id=sub.id,
-        # Execute statement: details=f"Submission entered for {sub.student_name} ({sub.student_roll})"
         details=f"Submission entered for {sub.student_name} ({sub.student_roll})",
-    # Execute statement: )
     )
 
-    # Return result: SubmissionResponse(
     return SubmissionResponse(
-        # Execute statement: id=sub.id
         id=sub.id,
-        # Execute statement: assignment_id=sub.assignment_id
         assignment_id=sub.assignment_id,
-        # Execute statement: student=sub.student_name
         student=sub.student_name,
-        # Execute statement: roll=sub.student_roll
         roll=sub.student_roll,
-        # Execute statement: file_name=sub.file_name
         file_name=sub.file_name,
-        # Execute statement: status=sub.status
         status=sub.status,
-        # Execute statement: score=0.0
-        score=0.0,
-        # Execute statement: similarity=0.0
-        similarity=0.0,
-        # Execute statement: ai_content=0.0
-        ai_content=0.0,
-        # Execute statement: web_plagiarism=0.0
-        web_plagiarism=0.0,
-        # Execute statement: file_url=sub.file_url
+        score=None,
+        max_score=None,
+        similarity=None,
+        ai_content=None,
+        web_plagiarism=None,
         file_url=sub.file_url,
-        # Execute statement: created_at=sub.created_at
         created_at=sub.created_at,
-    # Execute statement: )
     )
 
 
 # Route handler handling HTTP GET requests
 @router.get("/assignments/{assignment_id}/submissions", response_model=List[SubmissionResponse])
-# Define function to get assignment submissions
 def get_assignment_submissions(
-    # Execute statement: assignment_id: str
     assignment_id: str,
-    # Set db: Session to Depends(get_db)
     db: Session = Depends(get_db),
-# Execute statement: )
 ):
-    """Retrieve all submissions for an assignment with decrypted student names,
+    """Retrieve all active (non-deleted) submissions for an assignment."""
+    from app.models.rubric import Rubric
+    from app.services.rubric_utils import compute_rubric_total_marks
 
-    file URLs, and plagiarism scores.
-    """
-    # Set submissions to db.query(Submission).filter(Submission.assignment_id == assignment_id).all()
-    submissions = db.query(Submission).filter(Submission.assignment_id == assignment_id).all()
-    # Verify condition: not submissions
-    if not submissions:
-        # Check Supabase database
-        try:
-            # Import supabase from app.core.supabase
-            from app.core.supabase import supabase
-            # Set res to supabase.table("submissions").select("*").eq("assignment_id", assignment_id).execute()
-            res = supabase.table("submissions").select("*").eq("assignment_id", assignment_id).execute()
-            # Verify condition: res.data
-            if res.data:
-                # Iterate through: row in res.data
-                for row in res.data:
-                    # Set existing to db.query(Submission).filter(Submission.id == row["id"]).first()
-                    existing = db.query(Submission).filter(Submission.id == row["id"]).first()
-                    # Verify condition: not existing
-                    if not existing:
-                        # Set s to Submission(
-                        s = Submission(
-                            # Execute statement: id=row["id"]
-                            id=row["id"],
-                            # Execute statement: assignment_id=row["assignment_id"]
-                            assignment_id=row["assignment_id"],
-                            # Execute statement: student_name_encrypted=row["student_name_encrypted"]
-                            student_name_encrypted=row["student_name_encrypted"],
-                            # Execute statement: student_roll_encrypted=row["student_roll_encrypted"]
-                            student_roll_encrypted=row["student_roll_encrypted"],
-                            # Execute statement: student_email_encrypted=row.get("student_email_encrypted")
-                            student_email_encrypted=row.get("student_email_encrypted"),
-                            # Execute statement: file_name=row["file_name"]
-                            file_name=row["file_name"],
-                            # Execute statement: file_path=row.get("file_path", "")
-                            file_path=row.get("file_path", ""),
-                            # Execute statement: file_url=row.get("file_url")
-                            file_url=row.get("file_url"),
-                            # Execute statement: file_type=row.get("file_type", "pdf")
-                            file_type=row.get("file_type", "pdf"),
-                            # Execute statement: extracted_text=row.get("extracted_text")
-                            extracted_text=row.get("extracted_text"),
-                            # Execute statement: content=row.get("content") or row.get("extracted_text") or ""
-                            content=row.get("content") or row.get("extracted_text") or "",
-                            # Execute statement: file_content=row.get("file_content")
-                            file_content=row.get("file_content"),
-                            # Execute statement: similarity_score=float(row.get("similarity_score") or 0.0)
-                            similarity_score=float(row.get("similarity_score") or 0.0),
-                            # Execute statement: ai_content_probability=float(row.get("ai_content_probability") or 0.0)
-                            ai_content_probability=float(row.get("ai_content_probability") or 0.0),
-                            # Execute statement: web_plagiarism_score=float(row.get("web_plagiarism_score") or 0.0)
-                            web_plagiarism_score=float(row.get("web_plagiarism_score") or 0.0),
-                            # Execute statement: status=row.get("status", "pending")
-                            status=row.get("status", "pending"),
-                        # Execute statement: )
-                        )
-                        # Add entity record to database session
-                        db.add(s)
-                # Commit transaction modifications to local database
-                db.commit()
-                # Set submissions to db.query(Submission).filter(Submission.assignment_id == assignment_id).all()
-                submissions = db.query(Submission).filter(Submission.assignment_id == assignment_id).all()
-        # Catch and handle exception: except Exception as e
-        except Exception as e:
-            # Log warning notice message to runtime logger
-            logger.warning(f"Supabase submissions fetch fallback notice: {e}")
+    assign = db.query(Assignment).filter(
+        Assignment.id == assignment_id,
+        Assignment.deleted_at.is_(None),
+    ).first()
+    if not assign:
+        return []
 
-    # Set res_list to []
+    resolved_max_score = assign.max_score
+    if assign.rubric_id:
+        rub = db.query(Rubric).filter(Rubric.id == assign.rubric_id, Rubric.deleted_at.is_(None)).first()
+        if rub:
+            rub_total = compute_rubric_total_marks(rub, fallback_max_score=assign.max_score)
+            if rub_total is not None and rub_total > 0:
+                resolved_max_score = rub_total
+
+    submissions = (
+        db.query(Submission)
+        .filter(Submission.assignment_id == assignment_id, Submission.deleted_at.is_(None))
+        .all()
+    )
+
     res_list = []
-    # Iterate through: s in submissions
     for s in submissions:
-        # Score defaults to None when submission has not yet been evaluated by educator command
         score = None
-        max_s = None
+        max_s = resolved_max_score
         crit = None
         fb = None
         plag = None
@@ -1739,7 +1295,7 @@ def get_assignment_submissions(
                     else s.draft_grade.suggested_score
                 )
             )
-            max_s = s.draft_grade.max_score or 100.0
+            max_s = resolved_max_score or s.draft_grade.max_score
             crit = s.draft_grade.criteria_breakdown or s.draft_grade.criteria_scores
             fb = s.draft_grade.feedback or s.draft_grade.ai_feedback
             plag = s.draft_grade.plagiarism_report
@@ -1755,16 +1311,14 @@ def get_assignment_submissions(
                         else draft.suggested_score
                     )
                 )
-                max_s = draft.max_score or 100.0
+                max_s = resolved_max_score or draft.max_score
                 crit = draft.criteria_breakdown or draft.criteria_scores
                 fb = draft.feedback or draft.ai_feedback
                 plag = draft.plagiarism_report
 
-        # If status indicates review required or failure or not yet evaluated, score is strictly None
         if s.status in ("needs_review", "grading_failed", "unmatched", "ready", "queued"):
             score = None
 
-        # Preserve student full name and ensure it never renders as single letter "A"
         display_student = s.student_name
         if not display_student or len(display_student.strip()) <= 1 or display_student.strip().upper() in ("A", "UNMATCHED"):
             display_student = s.file_name or "Submission"
@@ -1791,7 +1345,6 @@ def get_assignment_submissions(
                 created_at=s.created_at,
             )
         )
-    # Return result: res_list
     return res_list
 
 
@@ -1825,7 +1378,7 @@ def list_all_submissions(
     """Retrieve all submissions, optionally filtered by assignment_id query parameter."""
     if assignment_id:
         return get_assignment_submissions(assignment_id=assignment_id, db=db)
-    all_subs = db.query(Submission).all()
+    all_subs = db.query(Submission).filter(Submission.deleted_at.is_(None)).all()
     if not all_subs:
         return []
     res_list = []
@@ -1859,152 +1412,64 @@ def assign_submission_student(
 # Execute statement: )
 ):
     """Manually assign an unmatched submission to an enrolled student."""
-    # Set sub to db.query(Submission).filter(Submission.id == submission_id).first()
-    sub = db.query(Submission).filter(Submission.id == submission_id).first()
-    # Verify condition: not sub
+    from app.models.student import Student
+    sub = db.query(Submission).filter(Submission.id == submission_id, Submission.deleted_at.is_(None)).first()
     if not sub:
-        # Raise error condition: HTTPException(status_code=404, detail="Submission not found")
         raise HTTPException(status_code=404, detail="Submission not found")
 
-    # Set student_record to None
-    student_record = None
-    # Begin try block to execute operations safely
-    try:
-        # Import supabase from app.core.supabase
-        from app.core.supabase import supabase
-        # Set s_res to supabase.table("students").select("*").eq("id", payload.student_id).execute()
-        s_res = supabase.table("students").select("*").eq("id", payload.student_id).execute()
-        # Verify condition: s_res.data
-        if s_res.data:
-            # Set student_record to s_res.data[0]
-            student_record = s_res.data[0]
-    # Catch and handle exception: except Exception as e
-    except Exception as e:
-        # Log warning notice message to runtime logger
-        logger.warning(f"Error fetching student from Supabase: {e}")
+    student_obj = db.query(Student).filter(Student.id == payload.student_id, Student.deleted_at.is_(None)).first()
+    student_name = student_obj.full_name if student_obj else "Assigned Student"
+    student_roll = student_obj.roll_number if student_obj else "UNKNOWN"
+    student_email = student_obj.email if (student_obj and student_obj.email) else f"{student_roll}@university.edu"
 
-    # Set student_name to student_record.get("full_name") if student_record else "Assigned Student"
-    student_name = student_record.get("full_name") if student_record else "Assigned Student"
-    # Set student_roll to student_record.get("roll_number") if student_record else "UNKNOWN"
-    student_roll = student_record.get("roll_number") if student_record else "UNKNOWN"
-    # Set student_email to student_record.get("email") if student_record else f"{student_roll}@university.edu"
-    student_email = student_record.get("email") if student_record else f"{student_roll}@university.edu"
-
-    # Set sub.student_id to payload.student_id
     sub.student_id = payload.student_id
-    # Set sub.student_name to student_name
     sub.student_name = student_name
-    # Set sub.student_roll to student_roll
     sub.student_roll = student_roll
-    # Set sub.student_email to student_email
     sub.student_email = student_email
-    # Verify condition: sub.status == "unmatched"
     if sub.status == "unmatched":
-        # Set sub.status to "queued"
         sub.status = "queued"
 
-    # Commit transaction modifications to local database
     db.commit()
-    # Execute statement: db.refresh(sub)
     db.refresh(sub)
 
-    # Sync to Supabase
-    try:
-        # Import supabase from app.core.supabase
-        from app.core.supabase import supabase
-        # Execute statement: supabase.table("submissions").update({
-        supabase.table("submissions").update({
-            # Execute statement: "student_id": payload.student_id
-            "student_id": payload.student_id,
-            # Execute statement: "status": sub.status
-            "status": sub.status,
-            # Execute statement: "student_name_encrypted": sub.student_name_encrypted
-            "student_name_encrypted": sub.student_name_encrypted,
-            # Execute statement: "student_roll_encrypted": sub.student_roll_encrypted
-            "student_roll_encrypted": sub.student_roll_encrypted,
-        # Execute statement: }).eq("id", submission_id).execute()
-        }).eq("id", submission_id).execute()
-    # Catch and handle exception: except Exception as e
-    except Exception as e:
-        # Log warning notice message to runtime logger
-        logger.warning(f"Error updating submission in Supabase: {e}")
-
-    # Score defaults to None when submission is ungraded
     score = None
-    # Max score defaults to None when submission is ungraded
     max_s = None
-    # Criteria breakdown defaults to None
     crit = None
-    # Qualitative feedback defaults to None
     fb = None
-    # Plagiarism report defaults to None
     plag = None
-    # Verify condition: sub.draft_grade
     if sub.draft_grade:
-        # Set score to (
         score = (
-            # Execute statement: sub.draft_grade.final_score
             sub.draft_grade.final_score
-            # Execute statement: if sub.draft_grade.final_score is not None
             if sub.draft_grade.final_score is not None
-            # Execute statement: else (
             else (
-                # Execute statement: sub.draft_grade.total_score
                 sub.draft_grade.total_score
-                # Execute statement: if sub.draft_grade.total_score is not None
                 if sub.draft_grade.total_score is not None
-                # Execute statement: else (sub.draft_grade.suggested_score or 0.0)
-                else (sub.draft_grade.suggested_score or 0.0)
-            # Execute statement: )
+                else sub.draft_grade.suggested_score
             )
-        # Execute statement: )
         )
-        # Set max_s to sub.draft_grade.max_score or 100.0
-        max_s = sub.draft_grade.max_score or 100.0
-        # Set crit to sub.draft_grade.criteria_breakdown or sub.draft_grade.criteria_scores
+        max_s = sub.draft_grade.max_score
         crit = sub.draft_grade.criteria_breakdown or sub.draft_grade.criteria_scores
-        # Set fb to sub.draft_grade.feedback or sub.draft_grade.ai_feedback
         fb = sub.draft_grade.feedback or sub.draft_grade.ai_feedback
-        # Set plag to sub.draft_grade.plagiarism_report
         plag = sub.draft_grade.plagiarism_report
 
-    # Return result: SubmissionResponse(
     return SubmissionResponse(
-        # Execute statement: id=sub.id
         id=sub.id,
-        # Execute statement: assignment_id=sub.assignment_id
         assignment_id=sub.assignment_id,
-        # Execute statement: student=sub.student_name
         student=sub.student_name,
-        # Execute statement: roll=sub.student_roll
         roll=sub.student_roll,
-        # Execute statement: student_id=sub.student_id
         student_id=sub.student_id,
-        # Execute statement: file_name=sub.file_name
         file_name=sub.file_name,
-        # Execute statement: status=sub.status
         status=sub.status,
-        # Execute statement: score=score
         score=score,
-        # Execute statement: max_score=max_s
         max_score=max_s,
-        # Execute statement: similarity=sub.similarity_score or 0.0
-        similarity=sub.similarity_score or 0.0,
-        # AI content probability, None until evaluation has run
+        similarity=sub.similarity_score,
         ai_content=sub.ai_content_probability if sub.draft_grade else None,
-        # Web search plagiarism score, None until checked
         web_plagiarism=sub.web_plagiarism_score if sub.draft_grade else None,
-        # Execute statement: file_url=sub.file_url
         file_url=sub.file_url,
-        # Execute statement: criteria_scores=crit
         criteria_scores=crit,
-        # Execute statement: feedback=fb
         feedback=fb,
-        # Execute statement: plagiarism_report=plag
         plagiarism_report=plag,
-        # Execute statement: created_at=sub.created_at
         created_at=sub.created_at,
-    # Execute statement: )
     )
 
 
@@ -2052,15 +1517,8 @@ def delete_single_submission(
         db.commit()
     except Exception as db_err:
         db.rollback()
-        logger.error(f"Error deleting submission {submission_id} from local db: {db_err}")
+        logger.error(f"Error deleting submission {submission_id} from database: {db_err}")
         raise HTTPException(status_code=500, detail="Failed to delete submission.")
-
-    if settings.USE_SUPABASE:
-        try:
-            from app.core.supabase import supabase
-            supabase.table("submissions").delete().eq("id", submission_id).execute()
-        except Exception as e:
-            logger.warning(f"Supabase submission delete notice: {e}")
 
     return None
 
@@ -2105,14 +1563,7 @@ def clear_assignment_submissions(
         db.commit()
     except Exception as db_err:
         db.rollback()
-        logger.error(f"Error clearing submissions from local db: {db_err}")
+        logger.error(f"Error clearing submissions from database: {db_err}")
         raise HTTPException(status_code=500, detail="Failed to clear submissions.")
-
-    if settings.USE_SUPABASE:
-        try:
-            from app.core.supabase import supabase
-            supabase.table("submissions").delete().eq("assignment_id", assignment_id).execute()
-        except Exception as e:
-            logger.warning(f"Supabase clear submissions notice: {e}")
 
     return {"cleared": count}

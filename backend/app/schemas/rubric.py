@@ -32,9 +32,9 @@ class RubricCriterionSchema(VerismBaseModel):
     # Percentage or point weight of this criterion, defaulting to 25.0
     weight: Optional[float] = 25.0
     # Maximum points achievable for this criterion
-    max_points: Optional[float] = 25.0
+    max_points: Optional[float] = None
     # Maximum score alias supporting the 'max' field name
-    max_score: Optional[float] = Field(default=25.0, alias="max")
+    max_score: Optional[float] = Field(default=None, alias="max")
     # Ordinal index for sequencing criteria in the UI, defaulting to 0
     order_index: int = 0
     # Ordered list of distinct performance levels for this criterion
@@ -72,9 +72,9 @@ class RubricResponse(VerismBaseModel):
     # Optional course identifier
     course_id: Optional[str] = None
     # Total points possible across all criteria in the rubric
-    total_marks: float = 100.0
+    total_marks: Optional[float] = None
     # Total maximum score alias
-    total_max_score: Optional[float] = 100.0
+    total_max_score: Optional[float] = None
     # ISO-formatted creation timestamp string
     created_at: Optional[str] = None
     # Complete list of criteria and levels in this rubric

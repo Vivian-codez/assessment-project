@@ -876,6 +876,13 @@ class GeminiEvaluationService:
             # Append prompt injection routing reason
             routing_reasons.append("Prompt injection attempt detected inside submission text.")
 
+        from app.services.rubric_utils import get_criterion_max_points
+
+        rubric_points_sum = sum(get_criterion_max_points(c) for c in (rubric_criteria or []))
+        rubric_weights_sum = sum(float(c.get("weight") or 0.0) for c in (rubric_criteria or []))
+        resolved_target_max = float(max_score) if max_score else (rubric_points_sum or 100.0)
+        use_direct_criterion_points = rubric_points_sum > 0 and abs(rubric_points_sum - resolved_target_max) < 0.01
+
         # Iterate through LLM criteria judgements
         for judgement in raw_output.criteria:
             # Retrieve criterion configuration from lookup map
@@ -888,7 +895,7 @@ class GeminiEvaluationService:
             # Resolve criterion name
             c_name = crit_def.get("name") or crit_def.get("criterion_name") or "Criterion" if crit_def else "Criterion"
             # Resolve criterion weight
-            c_weight = float(crit_def.get("weight") or (100.0 / len(rubric_criteria) if rubric_criteria else 25.0)) if crit_def else 25.0
+            c_weight = float(crit_def.get("weight") or 0.0) if crit_def else 0.0
             # Accumulate weight sum
             total_weight_sum += c_weight
 
@@ -916,7 +923,9 @@ class GeminiEvaluationService:
                 logger.warning(f"LLM selected unrecognized tier '{judgement.tier_id}' for criterion '{c_name}'. Defaulting to lowest tier.")
 
             # Resolve points for selected tier
-            crit_max = float(crit_def.get("max_points") or crit_def.get("max_score") or 4.0) if crit_def else 4.0
+            crit_max = get_criterion_max_points(crit_def) if crit_def else 4.0
+            if crit_max <= 0:
+                crit_max = 4.0
             if matched_tier and matched_tier.get("points") is not None:
                 tier_pts = float(matched_tier.get("points"))
             else:
@@ -929,9 +938,16 @@ class GeminiEvaluationService:
                 # Add confidence routing reason
                 routing_reasons.append(f"Low confidence ({judgement.confidence:.2f}) on criterion '{c_name}'.")
 
-            # Calculate actual earned marks for this criterion scaled to assignment max_score
-            # Criterion allocated marks out of assignment max_score:
-            crit_allocated_marks = (c_weight / 100.0) * float(max_score)
+            # Allocate marks directly from criterion points when rubric matches max_score,
+            # otherwise weight proportionally by explicit weights first, then criterion points
+            if use_direct_criterion_points:
+                crit_allocated_marks = crit_max
+            elif rubric_weights_sum > 0:
+                crit_allocated_marks = (c_weight / rubric_weights_sum) * resolved_target_max
+            elif rubric_points_sum > 0:
+                crit_allocated_marks = (crit_max / rubric_points_sum) * resolved_target_max
+            else:
+                crit_allocated_marks = resolved_target_max / max(1, len(rubric_criteria or []))
             # Scaled score: (tier_pts / crit_max) * crit_allocated_marks
             criterion_score = round((tier_pts / crit_max) * crit_allocated_marks, 2) if crit_max > 0 else tier_pts
             total_weighted_score += criterion_score

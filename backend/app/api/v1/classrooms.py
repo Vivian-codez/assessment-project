@@ -20,8 +20,6 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 # Import get_db dependency helper to acquire database sessions
 from app.core.database import get_db
-# Import Supabase client instance for remote synchronization
-from app.core.supabase import supabase
 # Import application logger for debugging and notices
 from app.core.logging import logger
 # Import Classroom SQLAlchemy database model
@@ -97,43 +95,12 @@ def get_classrooms(
         # Return empty list when no instructor identity is present
         classrooms = []
 
-    # Optional cloud sync if enabled
-    # Check if cloud synchronization is enabled via settings
-    if settings.USE_SUPABASE and current_instructor and current_instructor.id:
-        # Begin try block to sync classrooms from Supabase
-        try:
-            # Fetch remote classrooms from Supabase table scoped to current instructor
-            res = supabase.table("classrooms").select("*").eq("instructor_id", current_instructor.id).execute()
-            # Iterate through rows returned by Supabase
-            for row in (res.data or []):
-                # Convert remote row ID to string
-                r_id = str(row["id"])
-                # Check if this classroom ID is already in the local classrooms list
-                if not any(c.id == r_id for c in classrooms):
-                    # Instantiate new Classroom model from remote data
-                    new_c = Classroom(
-                        id=r_id,
-                        name=row["name"],
-                        code=row["code"],
-                        instructor_id=row.get("instructor_id"),
-                    )
-                    # Add new classroom to database session
-                    db.add(new_c)
-                    # Append to in-memory list
-                    classrooms.append(new_c)
-            # Commit newly synchronized cloud classrooms
-            db.commit()
-        # Catch exceptions during cloud sync
-        except Exception as e:
-            # Log warning notice for failed cloud sync
-            logger.warning(f"Cloud classroom sync notice: {e}")
-
     # Initialize results list for formatted response items
     results = []
     # Iterate through all resolved classrooms
     for c in classrooms:
-        # Count total enrolled students in this classroom
-        st_count = db.query(Student).filter(Student.classroom_id == c.id).count()
+        # Count total active enrolled students in this classroom
+        st_count = db.query(Student).filter(Student.classroom_id == c.id, Student.deleted_at.is_(None)).count()
         # Append formatted ClassroomResponse schema object to results
         results.append(
             ClassroomResponse(
@@ -222,33 +189,6 @@ def create_classroom(
     # Refresh classroom instance from database
     db.refresh(new_classroom)
 
-    # Optional cloud sync if enabled
-    # Check if Supabase cloud synchronization is enabled
-    if settings.USE_SUPABASE:
-        # Begin try block to sync to Supabase
-        try:
-            # Upsert classroom record in Supabase classrooms table
-            supabase.table("classrooms").upsert({
-                "id": c_id,
-                "name": payload.name.strip(),
-                "code": payload.code.strip(),
-                "instructor_id": inst_id,
-            }).execute()
-            # Upsert corresponding course record in Supabase courses table
-            supabase.table("courses").upsert({
-                "id": c_id,
-                "name": payload.name.strip(),
-                "code": payload.code.strip(),
-                "section": "A",
-                "tone": "lav",
-                "students_count": 0,
-                "instructor_id": inst_id,
-            }).execute()
-        # Catch exceptions during cloud sync
-        except Exception as e:
-            # Log warning notice for failed cloud sync
-            logger.warning(f"Cloud classroom sync notice: {e}")
-
     # Return newly created classroom response schema
     return ClassroomResponse(
         id=new_classroom.id,
@@ -302,8 +242,8 @@ def get_classroom(
         # Raise HTTP 404 exception indicating classroom not found
         raise HTTPException(status_code=404, detail="Classroom not found")
 
-    # Count enrolled students for this classroom
-    st_count = db.query(Student).filter(Student.classroom_id == c.id).count()
+    # Count active enrolled students for this classroom
+    st_count = db.query(Student).filter(Student.classroom_id == c.id, Student.deleted_at.is_(None)).count()
     # Return formatted ClassroomResponse schema
     return ClassroomResponse(
         id=c.id,
@@ -340,25 +280,9 @@ def delete_classroom(
     if crs:
         # Delete course record
         db.delete(crs)
-    # Commit deletions to local database
+    # Commit deletions to database
     db.commit()
 
-    # Check if Supabase cloud deletion is enabled
-    if settings.USE_SUPABASE:
-        # Begin try block to delete from Supabase
-        try:
-            # Delete students associated with this classroom in Supabase
-            supabase.table("students").delete().eq("classroom_id", classroom_id).execute()
-            # Delete rubrics associated with this classroom in Supabase
-            supabase.table("rubrics").delete().eq("classroom_id", classroom_id).execute()
-            # Delete classroom record in Supabase
-            supabase.table("classrooms").delete().eq("id", classroom_id).execute()
-        # Catch any remote deletion errors
-        except Exception as e:
-            # Log warning notice for cloud classroom delete failure
-            logger.warning(f"Cloud classroom delete notice: {e}")
-
-    # Return None for HTTP 204 No Content response
     return None
 
 
@@ -500,24 +424,9 @@ def enroll_students_manual(
     crs = db.query(Course).filter(Course.id == classroom_id).first()
     # If course exists, update its students_count attribute
     if crs:
-        # Count current students enrolled in classroom and update course
-        crs.students_count = db.query(Student).filter(Student.classroom_id == classroom_id).count()
-        # Commit updated student count to database
+        crs.students_count = db.query(Student).filter(Student.classroom_id == classroom_id, Student.deleted_at.is_(None)).count()
         db.commit()
 
-    # Optional cloud sync
-    # Check if Supabase cloud sync is enabled and records were processed
-    if settings.USE_SUPABASE and inserted_or_updated:
-        # Begin try block to upsert students in Supabase
-        try:
-            # Upsert students into Supabase handling roll number conflict
-            supabase.table("students").upsert(inserted_or_updated, on_conflict="classroom_id,roll_number").execute()
-        # Catch any exceptions during cloud sync
-        except Exception as e:
-            # Log warning notice for failed cloud student enrollment sync
-            logger.warning(f"Cloud student enrollment sync notice: {e}")
-
-    # Return summary dictionary with total inserted count and student list
     return {
         "status": "success",
         "total_inserted": len(inserted_or_updated),
@@ -764,24 +673,9 @@ async def upload_students_csv(
     crs = db.query(Course).filter(Course.id == classroom_id).first()
     # Check if linked course exists
     if crs:
-        # Recalculate and update enrolled student count
-        crs.students_count = db.query(Student).filter(Student.classroom_id == classroom_id).count()
-        # Commit updated course count to database
+        crs.students_count = db.query(Student).filter(Student.classroom_id == classroom_id, Student.deleted_at.is_(None)).count()
         db.commit()
 
-    # Optional cloud sync
-    # Check if cloud sync is enabled and records were inserted
-    if settings.USE_SUPABASE and inserted_records:
-        # Begin try block to sync to Supabase
-        try:
-            # Upsert inserted students into Supabase table
-            supabase.table("students").upsert(inserted_records, on_conflict="classroom_id,roll_number").execute()
-        # Catch exceptions during cloud sync
-        except Exception as e:
-            # Log warning notice for failed CSV roster cloud sync
-            logger.warning(f"Cloud CSV roster sync notice: {e}")
-
-    # Resolve MIME type for CSV upload
     csv_mime = getattr(file, "content_type", None) or mimetypes.guess_type(file.filename or "")[0] or "text/csv"
 
     # Return CSV upload response schema with insertion and skip details
@@ -809,50 +703,14 @@ def get_classroom_students(
     current_instructor: Instructor = Depends(get_current_instructor),
 ):
     # Docstring explaining retrieval of roll call list sorted by roll number
-    """Retrieve complete enrolled roll call list sorted by roll_number."""
-    # Query enrolled students sorted by roll number ascending
+    """Retrieve complete active enrolled roll call list sorted by roll_number."""
     students = (
         db.query(Student)
-        .filter(Student.classroom_id == classroom_id)
+        .filter(Student.classroom_id == classroom_id, Student.deleted_at.is_(None))
         .order_by(Student.roll_number.asc())
         .all()
     )
 
-    # Optional cloud fetch fallback if empty
-    # Check if local list is empty and cloud sync is enabled
-    if not students and settings.USE_SUPABASE:
-        # Begin try block for fallback query
-        try:
-            # Query Supabase for students in this classroom ordered by roll number
-            res = (
-                supabase.table("students")
-                .select("*")
-                .eq("classroom_id", classroom_id)
-                .order("roll_number")
-                .execute()
-            )
-            # Iterate through retrieved student rows
-            for s_data in (res.data or []):
-                # Instantiate Student model from remote row data
-                new_st = Student(
-                    id=str(s_data["id"]),
-                    classroom_id=str(s_data["classroom_id"]),
-                    roll_number=str(s_data["roll_number"]),
-                    full_name=str(s_data["full_name"]),
-                    email=s_data.get("email"),
-                )
-                # Add student to local database session
-                db.add(new_st)
-                # Append student to in-memory list
-                students.append(new_st)
-            # Commit synchronized students to local database
-            db.commit()
-        # Catch fallback query exceptions
-        except Exception as e:
-            # Log debug notice for cloud student query notice
-            logger.debug(f"Cloud students fallback query notice: {e}")
-
-    # Format and return list of StudentResponse schema instances
     return [
         StudentResponse(
             id=s.id,
@@ -914,18 +772,11 @@ def delete_classroom_student(
     db.commit()
 
     # Recalculate and update enrolled student count on classroom and course
-    active_count = db.query(Student).filter(Student.classroom_id == classroom_id).count()
+    active_count = db.query(Student).filter(Student.classroom_id == classroom_id, Student.deleted_at.is_(None)).count()
     crs = db.query(Course).filter(Course.id == classroom_id).first()
     if crs:
         crs.students_count = active_count
         db.commit()
-
-    # Cloud Supabase synchronization if enabled
-    if settings.USE_SUPABASE:
-        try:
-            supabase.table("students").delete().eq("id", student_id).eq("classroom_id", classroom_id).execute()
-        except Exception as e:
-            logger.warning(f"Cloud student delete notice: {e}")
 
     return None
 

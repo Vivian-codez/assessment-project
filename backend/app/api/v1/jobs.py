@@ -179,24 +179,11 @@ def trigger_batch_evaluation(
     # Generate unique batch job identifier
     job_id = f"job_{uuid.uuid4().hex[:12]}"
 
-    # Query local database count of submissions for assignment
-    submission_count = db.query(Submission).filter(Submission.assignment_id == assignment_id).count()
-    # Check if local submission count is zero
-    if submission_count == 0:
-        # Wrap Supabase query in try block
-        try:
-            # Import Supabase client dynamically
-            from app.core.supabase import supabase
-            # Query exact count from Supabase submissions table
-            sb_res = supabase.table("submissions").select("id", count="exact").eq("assignment_id", assignment_id).execute()
-            # Check if count was returned
-            if sb_res.count:
-                # Update submission count with cloud count
-                submission_count = sb_res.count
-        # Catch query errors
-        except Exception:
-            # Pass gracefully
-            pass
+    # Query database count of active submissions for assignment
+    submission_count = db.query(Submission).filter(
+        Submission.assignment_id == assignment_id,
+        Submission.deleted_at.is_(None),
+    ).count()
 
     # Instantiate new BatchJob database model
     job = BatchJob(

@@ -8,8 +8,8 @@ import sys
 
 # Set execution environment mode to test
 os.environ["APP_ENV"] = "test"
-# Set isolated SQLite test database URI
-os.environ["DATABASE_URL"] = "sqlite:///./ci_test.db"
+# Set isolated in-memory SQLite test database URI (never writes .db files to disk)
+os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 # Ensure dummy cryptographic JWT secret key is configured for tests
 os.environ.setdefault("SECRET_KEY", "ci-test-secret-key-for-automated-verification-32ch")
 # Ensure dummy Gemini API key is configured for test mock execution

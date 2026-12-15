@@ -2688,7 +2688,7 @@ function Dashboard({
                   <p>
                     AI Suggested:{" "}
                     <span className="font-semibold text-ink">
-                      {item.score !== null && item.score !== undefined ? `${item.score}/100` : "—"}
+                      {item.score !== null && item.score !== undefined ? `${item.score}/${item.max_score ?? "—"}` : "—"}
                     </span>
                   </p>
                   {/* Integrity indicators with real values or em-dash */}
@@ -3407,7 +3407,12 @@ function AssignmentsView({
                       <span className="font-medium text-sage-ink flex items-center gap-1">
                         <Check className="size-3 text-sage" />
                         {linkedRubric.title || linkedRubric.name} (
-                        {linkedRubric.total_marks || linkedRubric.total_max_score || 100} pts)
+                        {linkedRubric.total_marks ??
+                          linkedRubric.total_max_score ??
+                          (linkedRubric.criteria?.reduce((sum, c) => sum + Number(c.max_points ?? c.max_score ?? c.max ?? 0), 0) ||
+                            activeAssign.max_score ||
+                            "—")}{" "}
+                        pts)
                       </span>
                       <button
                         type="button"
@@ -3657,7 +3662,9 @@ function AssignmentsView({
                             </span>
                           ) : (
                             <span className="text-[11px] font-bold text-ink">
-                              {sub.score !== null && sub.score !== undefined ? `${sub.score}` : "—"}/100
+                              {sub.score !== null && sub.score !== undefined
+                                ? `${sub.score}/${sub.max_score ?? activeAssign.max_score ?? "—"}`
+                                : "—"}
                             </span>
                           )}
                         </div>
@@ -3741,7 +3748,12 @@ function AssignmentsView({
                           <span className="font-semibold text-ink">
                             "{linkedRubric.title || linkedRubric.name}"
                           </span>{" "}
-                          ({linkedRubric.total_marks || linkedRubric.total_max_score || 100} pts,{" "}
+                          ({linkedRubric.total_marks ??
+                            linkedRubric.total_max_score ??
+                            (linkedRubric.criteria?.reduce((sum, c) => sum + Number(c.max_points ?? c.max_score ?? c.max ?? 0), 0) ||
+                              activeAssign.max_score ||
+                              "—")}{" "}
+                          pts,{" "}
                           {linkedRubric.criteria?.length || 0} criteria rows).
                         </>
                       ) : (
@@ -4003,7 +4015,10 @@ function AssignmentsView({
                             </p>
                           </div>
                           <Badge variant="secondary" className="font-mono text-xs">
-                            {r.total_marks || r.total_max_score || 100} pts
+                            {r.total_marks ??
+                              r.total_max_score ??
+                              (r.criteria?.reduce((sum, c) => sum + Number(c.max_points ?? c.max_score ?? c.max ?? 0), 0) || 0)}{" "}
+                            pts
                           </Badge>
                         </div>
 
@@ -4143,10 +4158,14 @@ function AssessmentsView({
 
   const handleSaveRubric = async () => {
     try {
+      const computedTotal = criteria.reduce(
+        (sum, c) => sum + Number(c.max_points ?? c.max_score ?? c.max ?? 0),
+        0
+      );
       const res = await api.rubrics.create({
         name: assignment ? `${assignment.title} Rubric` : `${course.code} Rubric`,
         course_id: course.id,
-        total_max_score: 100,
+        total_max_score: computedTotal,
         criteria,
       });
       setRubrics([res, ...rubrics]);
@@ -4591,7 +4610,9 @@ function AIGradingView({
                     {sub.score !== null && sub.score !== undefined ? (
                       <>
                         {sub.score}
-                        <span className="text-sm text-muted-ink">/100</span>
+                        <span className="text-sm text-muted-ink">
+                          /{sub.max_score ?? assignment?.max_score ?? "—"}
+                        </span>
                       </>
                     ) : (
                       <span className="text-sm text-muted-ink font-normal">—</span>
@@ -4730,7 +4751,8 @@ function ReviewWorkspace({
         teacher_feedback: teacherFeedback,
         action: "APPROVE",
       });
-      showToast(`Grade stamped and approved: ${editedScore}/100 for ${detail.student}!`);
+      const activeMax = detail.max_score ?? assignment?.max_score ?? "—";
+      showToast(`Grade stamped and approved: ${editedScore}/${activeMax} for ${detail.student}!`);
       onGraded();
       loadDetail(detail.id);
 
@@ -4844,7 +4866,7 @@ function ReviewWorkspace({
               className="shrink-0 text-xs"
               onClick={() => onSelectSubmission(sub.id)}
             >
-              {sub.student} ({sub.score !== null && sub.score !== undefined ? `${sub.score}/100` : "—"})
+              {sub.student} ({sub.score !== null && sub.score !== undefined ? `${sub.score}/${sub.max_score ?? assignment?.max_score ?? "—"}` : "—"})
             </Button>
           ))}
       </div>
@@ -5078,7 +5100,9 @@ function ReviewWorkspace({
             <div className="flex items-end gap-3 rounded-[11px] border border-line bg-paper px-4 py-4">
               <p className="font-display text-5xl leading-none text-ink">{editedScore}</p>
               <div className="pb-1">
-                <p className="text-xs text-muted-ink">Out of 100 marks</p>
+                <p className="text-xs text-muted-ink">
+                  Out of {detail?.max_score ?? currentSub?.max_score ?? assignment?.max_score ?? "—"} marks
+                </p>
                 <p className="mt-0.5 text-[11px] text-faint">Teacher has final authority</p>
               </div>
             </div>
@@ -5091,7 +5115,7 @@ function ReviewWorkspace({
             <div className="mt-auto flex flex-col gap-2 pt-6">
               <Button onClick={handleApproveGrade} className="bg-ink text-card hover:bg-ink/90">
                 <Check className="mr-1.5 size-4" />
-                Approve Grade · Final {editedScore}/100
+                Approve Grade · Final {editedScore}/{detail?.max_score ?? currentSub?.max_score ?? assignment?.max_score ?? "—"}
               </Button>
               <Button variant="outline" onClick={() => setEditing(!editing)}>
                 {editing ? "Finish Score Edits" : "Edit Rubric Marks"}
@@ -5335,7 +5359,9 @@ function GradebookView({
                       {s.score !== null && s.score !== undefined ? (
                         <>
                           {s.score}
-                          <span className="text-xs text-muted-ink">/100</span>
+                          <span className="text-xs text-muted-ink">
+                            /{s.max_score ?? assignment?.max_score ?? "—"}
+                          </span>
                         </>
                       ) : (
                         <span className="text-sm font-normal text-muted-ink">—</span>
@@ -6402,16 +6428,19 @@ function EditAssignmentModal({
     e.preventDefault();
     setSubmitting(true);
     try {
+      const effectiveMaxScore = criteria.length > 0 ? totalCriteriaWeight : maxScore;
       let linkedRubricId = assignment.rubric_id;
       if (criteria.length > 0) {
         try {
           const rubRes = await api.rubrics.create({
             title: `${title} Matrix Rubric`,
             course_id: assignment.course_id,
-            total_marks: maxScore,
+            total_marks: effectiveMaxScore,
             criteria: criteria.map((c) => ({
               criterion_name: c.criterion_name,
               weight: c.weight,
+              max_points: c.weight,
+              max_score: c.weight,
               description: c.description,
               levels: [
                 { level_name: "Exemplary", points: Number((c.weight * 1.0).toFixed(1)), description: "Completely satisfies requirements without defects." },
@@ -6430,7 +6459,7 @@ function EditAssignmentModal({
       const updated = await api.assignments.update(assignment.id, {
         title,
         description,
-        max_score: maxScore,
+        max_score: effectiveMaxScore,
         reference_assignment_text: referenceText,
         rubric_id: linkedRubricId,
       });
@@ -6520,7 +6549,7 @@ function EditAssignmentModal({
                   Rubric Criteria Matrix
                 </h3>
                 <p className="text-[11px] text-muted-ink">
-                  Total Weight: <strong className={cn(totalCriteriaWeight === 100 ? "text-sage" : "text-amber-ink")}>{totalCriteriaWeight}</strong> / 100 marks
+                  Total Rubric Marks: <strong className={cn(totalCriteriaWeight > 0 ? "text-sage" : "text-amber-ink")}>{totalCriteriaWeight}</strong> marks
                 </p>
               </div>
               <div className="flex items-center gap-2">

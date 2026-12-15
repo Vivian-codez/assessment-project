@@ -161,7 +161,10 @@ class StudentResolverService:
         # 1. Primary: Query local database via SQLAlchemy
         try:
             with SessionLocal() as db:
-                db_students = db.query(Student).filter(Student.classroom_id == classroom_id).all()
+                db_students = db.query(Student).filter(
+                    Student.classroom_id == classroom_id,
+                    Student.deleted_at.is_(None),
+                ).all()
                 if db_students:
                     return [
                         {
@@ -174,20 +177,7 @@ class StudentResolverService:
                         for s in db_students
                     ]
         except Exception as db_err:
-            logger.debug(f"Local student query notice for classroom {classroom_id}: {db_err}")
-
-        # 2. Optional: Cloud query fallback if USE_SUPABASE is true
-        if settings.USE_SUPABASE:
-            try:
-                res = (
-                    self.client.table("students")
-                    .select("id, classroom_id, roll_number, full_name, email")
-                    .eq("classroom_id", classroom_id)
-                    .execute()
-                )
-                return res.data or []
-            except Exception as e:
-                logger.error(f"Error fetching students for classroom {classroom_id} from cloud: {e}")
+            logger.debug(f"Student query notice for classroom {classroom_id}: {db_err}")
 
         return []
 
@@ -276,6 +266,7 @@ class StudentResolverService:
                     .filter(
                         Student.classroom_id == classroom_id,
                         func.lower(Student.roll_number) == clean_roll,
+                        Student.deleted_at.is_(None),
                     )
                     # Fetch first match
                     .first()
@@ -298,51 +289,9 @@ class StudentResolverService:
         # Catch database query errors
         except Exception as db_err:
             # Log debug notification regarding query error
-            logger.debug(f"Local student roll query notice: {db_err}")
+            logger.debug(f"Student roll query notice: {db_err}")
 
-        # Cloud fallback if USE_SUPABASE is enabled
-        if settings.USE_SUPABASE:
-            # Wrap cloud query in try block
-            try:
-                # Query Supabase students table matching classroom ID and exact roll number
-                res = (
-                    # Access students table
-                    self.client.table("students")
-                    # Select specific columns
-                    .select("id, classroom_id, roll_number, full_name, email")
-                    # Filter by classroom ID
-                    .eq("classroom_id", classroom_id)
-                    # Filter by exact stripped roll number
-                    .eq("roll_number", roll_number.strip())
-                    # Execute query
-                    .execute()
-                )
-                # Check if data was returned
-                if res.data:
-                    # Return first matched student record
-                    return res.data[0]
-
-                # Attempt case-insensitive match on Supabase table
-                res_ilike = (
-                    # Access students table
-                    self.client.table("students")
-                    # Select specific columns
-                    .select("id, classroom_id, roll_number, full_name, email")
-                    # Filter by classroom ID
-                    .eq("classroom_id", classroom_id)
-                    # Filter case-insensitively on roll number
-                    .ilike("roll_number", roll_number.strip())
-                    # Execute query
-                    .execute()
-                )
-                # Check if case-insensitive query matched a student
-                if res_ilike.data:
-                    # Return first matched student record
-                    return res_ilike.data[0]
-            # Catch cloud API query exceptions
-            except Exception as e:
-                # Log error notification regarding cloud query failure
-                logger.error(f"Error querying student by roll in cloud: {e}")
+        return None
 
         # Return None when no matching student could be resolved
         return None

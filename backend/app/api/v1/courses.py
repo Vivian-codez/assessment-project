@@ -53,59 +53,14 @@ def get_courses(
 ):
     # Route docstring describing course list retrieval
     """Retrieve all courses for the instructor dashboard."""
-    # 1. If cloud Supabase is enabled, optionally sync courses for active instructor
-    if settings.USE_SUPABASE and instructor and instructor.id:
-        # Wrap Supabase synchronization in try-except block
-        try:
-            # Import Supabase client singleton dynamically
-            from app.core.supabase import supabase
-            # Query course rows from Supabase courses table scoped to current instructor
-            sb_res = supabase.table("courses").select("*").eq("instructor_id", instructor.id).execute()
-            # Iterate through each fetched course row
-            for s_data in (sb_res.data or []):
-                # Convert ID to string
-                s_id = str(s_data["id"])
-                # Query local database to check if course already exists
-                existing = db.query(Course).filter(Course.id == s_id).first()
-                # Check if course is missing from local database
-                if not existing:
-                    # Add newly discovered course to local database session
-                    db.add(Course(
-                        # Set course identifier
-                        id=s_id,
-                        # Set course name
-                        name=s_data["name"],
-                        # Set course catalog code
-                        code=s_data["code"],
-                        # Set course section defaulting to A
-                        section=s_data.get("section", "A"),
-                        # Set UI color tone defaulting to lav
-                        tone=s_data.get("tone", "lav"),
-                        # Set student enrollment count
-                        students_count=s_data.get("students_count", 0),
-                        # Set foreign key to instructor
-                        instructor_id=s_data.get("instructor_id"),
-                    ))
-            # Commit synchronized course entities to database
-            db.commit()
-        # Catch network or synchronization errors
-        except Exception as e:
-            # Log debug notification regarding sync failure
-            logger.debug(f"Cloud courses sync notice: {e}")
-
-    # 2. Query courses from local database strictly scoped to current authenticated instructor
-    # Construct base query targeting Course database model
+    # Query courses from PostgreSQL strictly scoped to current authenticated instructor
     query = db.query(Course)
-    # Check if authenticated instructor has a valid ID
     if instructor and instructor.id:
-        # Filter courses strictly owned by instructor excluding soft-deleted courses
         courses = query.filter(
             Course.instructor_id == instructor.id,
             Course.deleted_at.is_(None),
         ).order_by(Course.created_at.desc()).all()
-    # Handle unassigned or anonymous instructor contexts
     else:
-        # Return empty list when no instructor context exists
         courses = []
 
     # Check if a non-empty search query string was provided
@@ -128,41 +83,25 @@ def get_courses(
     results = []
     # Iterate over each resolved course entity
     for c in courses:
-        # Calculate real-time counts
-        # Extract list of assignment IDs associated with this course
-        assignment_ids = [a.id for a in c.assignments]
-        # Count total assignments configured for course
+        # Calculate real-time counts excluding soft-deleted assignments and submissions
+        assignment_ids = [a.id for a in c.assignments if a.deleted_at is None]
         assign_count = len(assignment_ids)
 
-        # Initialize pending reviews counter to zero
         pending_reviews = 0
-        # Initialize similarity flags counter to zero
         similarity_flags = 0
 
-        # Check if course has any assignments
         if assignment_ids:
-            # Query count of draft grades that are not yet approved
             pending_reviews = (
-                # Query DraftGrade table
                 db.query(DraftGrade)
-                # Join Submission on submission foreign key
                 .join(Submission, DraftGrade.submission_id == Submission.id)
-                # Filter submissions belonging to course assignments
-                .filter(Submission.assignment_id.in_(assignment_ids))
-                # Filter grades not marked as approved
+                .filter(Submission.assignment_id.in_(assignment_ids), Submission.deleted_at.is_(None))
                 .filter(DraftGrade.status != "approved")
-                # Count total matching records
                 .count()
             )
-            # Query count of similarity matches flagged as high similarity
             similarity_flags = (
-                # Query SimilarityMatch table
                 db.query(SimilarityMatch)
-                # Filter matches belonging to course assignments
                 .filter(SimilarityMatch.assignment_id.in_(assignment_ids))
-                # Filter matches marked as High similarity
                 .filter(SimilarityMatch.status == "High similarity")
-                # Count total matching records
                 .count()
             )
 
@@ -220,60 +159,36 @@ def get_course_detail(
 ):
     # Route docstring describing course detail retrieval
     """Retrieve detailed metadata and health metrics for a course."""
-    # Query database for course matching course_id
-    course = db.query(Course).filter(Course.id == course_id).first()
-    # Check if course was not found
+    # Query database for active course matching course_id
+    course = db.query(Course).filter(Course.id == course_id, Course.deleted_at.is_(None)).first()
     if not course:
-        # Raise HTTP 404 Not Found exception
         raise HTTPException(status_code=404, detail="Course not found")
 
-    # Extract assignment IDs belonging to course
-    assignment_ids = [a.id for a in course.assignments]
-    # Calculate pending review count if assignments exist, otherwise zero
+    assignment_ids = [a.id for a in course.assignments if a.deleted_at is None]
     pending_reviews = (
-        # Query DraftGrade table
         db.query(DraftGrade)
-        # Join Submission on foreign key
         .join(Submission, DraftGrade.submission_id == Submission.id)
-        # Filter submissions belonging to course assignments
-        .filter(Submission.assignment_id.in_(assignment_ids))
-        # Filter grades not approved
+        .filter(Submission.assignment_id.in_(assignment_ids), Submission.deleted_at.is_(None))
         .filter(DraftGrade.status != "approved")
-        # Count total records
         .count()
     ) if assignment_ids else 0
 
-    # Query live count of active enrolled students in classroom
     live_students = db.query(Student).filter(Student.classroom_id == course.id, Student.deleted_at.is_(None)).count()
-    # Single source of truth: strictly use relational count without mock fallback
     student_count = live_students
 
-    # Return serialized CourseDetailResponse schema
     return CourseDetailResponse(
-        # Set course ID
         id=course.id,
-        # Set course name
         name=course.name,
-        # Set course code
         code=course.code,
-        # Set course section
         section=course.section,
-        # Set UI color tone
         tone=course.tone,
-        # Set student count
         students=student_count,
-        # Set total assignment count
-        assignments=len(course.assignments),
-        # Set pending reviews count
+        assignments=len(assignment_ids),
         reviews=pending_reviews,
-        # Set similarity flags count to zero default
         flags=0,
-        # Set health metric status indicator
         health="On track",
-        # Set next deadline date string
-        next_deadline="18 October 2024",
-        # Set average class score float
-        average_score=78.0,
+        next_deadline="—",
+        average_score=0.0,
     )
 
 
@@ -354,51 +269,9 @@ def create_course(
     )
     # Stage new classroom entity in database session
     db.add(new_classroom)
-    # Commit transaction to PostgreSQL database
     db.commit()
-    # Refresh course instance from database
     db.refresh(new_course)
 
-    # Check if cloud Supabase synchronization is enabled
-    if settings.USE_SUPABASE:
-        # Wrap Supabase sync in try-except block
-        try:
-            # Import Supabase client singleton dynamically
-            from app.core.supabase import supabase
-            # Upsert new course record to Supabase courses table
-            supabase.table("courses").upsert({
-                # Set course ID
-                "id": new_course.id,
-                # Set course name
-                "name": new_course.name,
-                # Set course code
-                "code": new_course.code,
-                # Set section
-                "section": new_course.section,
-                # Set UI color tone
-                "tone": new_course.tone,
-                # Set student count
-                "students_count": new_course.students_count,
-                # Set instructor ID
-                "instructor_id": new_course.instructor_id,
-            }).execute()
-            # Upsert new classroom record to Supabase classrooms table
-            supabase.table("classrooms").upsert({
-                # Set classroom ID
-                "id": new_course.id,
-                # Set classroom name
-                "name": new_course.name,
-                # Set classroom code
-                "code": new_course.code,
-                # Set instructor ID
-                "instructor_id": new_course.instructor_id,
-            }).execute()
-        # Catch synchronization errors
-        except Exception as e:
-            # Log warning message on cloud sync notice
-            logger.warning(f"Cloud course/classroom sync notice: {e}")
-
-    # Return serialized CourseResponse schema representation
     return CourseResponse(
         # Set course ID
         id=new_course.id,
@@ -457,23 +330,7 @@ def delete_course(
 
     # Delete course entity from session (cascades to assignments/submissions)
     db.delete(course)
-    # Commit transaction to PostgreSQL database
     db.commit()
-
-    # Check if cloud Supabase synchronization is enabled
-    if settings.USE_SUPABASE:
-        # Wrap Supabase deletion in try-except block
-        try:
-            # Import Supabase client singleton dynamically
-            from app.core.supabase import supabase
-            # Delete course record from Supabase courses table
-            supabase.table("courses").delete().eq("id", course_id).execute()
-            # Delete classroom record from Supabase classrooms table
-            supabase.table("classrooms").delete().eq("id", course_id).execute()
-        # Catch synchronization errors
-        except Exception as e:
-            # Log warning message on cloud deletion failure
-            logger.warning(f"Cloud course delete notice: {e}")
 
     # Return None for HTTP 204 No Content response
     return None

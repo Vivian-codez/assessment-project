@@ -41,8 +41,6 @@ from app.core.config import settings
 from app.core.database import SessionLocal
 # Import logger and audit event logging utilities
 from app.core.logging import logger, log_audit_event
-# Import Supabase client instance
-from app.core.supabase import supabase
 # Import the Assignment database model
 from app.models.assignment import Assignment
 # Import the Rubric database model
@@ -63,8 +61,8 @@ from app.services.vector_service import vector_service
 from app.services.ferpa_service import ferpa_service
 # Import the PDF and document text extraction service instance
 from app.services.pdf_service import pdf_service
-# Import the Supabase database and storage service wrapper
-from app.services.supabase_service import supabase_service
+# Import rubric scoring utilities
+from app.services.rubric_utils import compute_rubric_total_marks, get_criterion_max_points
 # Import grading evaluation Pydantic schemas
 from app.schemas.grading import EvaluationResult, CriterionEvaluationItem, PlagiarismReport
 
@@ -271,14 +269,22 @@ def similarity_check_task(self, assignment_id: str):
     db = SessionLocal()
     # Begin try block
     try:
-        # Query assignment
-        assign = db.query(Assignment).filter(Assignment.id == assignment_id).first()
+        # Query active assignment
+        assign = (
+            db.query(Assignment)
+            .filter(Assignment.id == assignment_id, Assignment.deleted_at.is_(None))
+            .first()
+        )
         # If not found, return error
         if not assign:
             # Return error
             return {"status": "error", "message": "Assignment not found"}
-        # Query submissions
-        subs = db.query(Submission).filter(Submission.assignment_id == assignment_id).all()
+        # Query active submissions
+        subs = (
+            db.query(Submission)
+            .filter(Submission.assignment_id == assignment_id, Submission.deleted_at.is_(None))
+            .all()
+        )
         # Return evaluated summary
         return {"status": "success", "assignment_id": assignment_id, "submissions_count": len(subs)}
     # Handle cleanup
@@ -386,110 +392,54 @@ def _ensure_assignment_in_db(
         # Return None if no assignment ID is present
         return None
 
-    # Query local database for assignment matching ID
-    assignment = db.query(Assignment).filter(Assignment.id == assignment_id).first()
-    # Check if assignment already exists locally
+    # Query local PostgreSQL database for active assignment matching ID
+    assignment = (
+        db.query(Assignment)
+        .filter(Assignment.id == assignment_id, Assignment.deleted_at.is_(None))
+        .first()
+    )
     if assignment:
-        # Return existing assignment entity
         return assignment
 
-    # Try fetching assignment details from Supabase if not found locally
-    try:
-        # Import Course model to ensure course foreign key reference exists
-        from app.models.course import Course
-        # Fetch assignment record from Supabase table
-        res = supabase.table("assignments").select("*").eq("id", assignment_id).execute()
-        # Verify if Supabase returned data for this assignment
-        if res.data:
-            # Extract first matching assignment record
-            a_data = res.data[0]
-            # Get course ID from record or fallback to default
-            course_id = a_data.get("course_id") or "c_default"
-            # Query local database for course entity
-            course = db.query(Course).filter(Course.id == course_id).first()
-            # If course does not exist locally, fetch and create it
-            if not course:
-                # Query Supabase for course data
-                c_res = supabase.table("courses").select("*").eq("id", course_id).execute()
-                # Extract course data dictionary
-                c_data = c_res.data[0] if (c_res and c_res.data) else {}
-                # Instantiate new Course model with fallback defaults
-                course = Course(
-                    id=course_id,
-                    name=c_data.get("name", "Classroom Course"),
-                    code=c_data.get("code", "CS101"),
-                    section=c_data.get("section", "A"),
-                    tone=c_data.get("tone", "lav"),
-                )
-                # Add course to database session
-                db.add(course)
-                # Commit course creation to database
-                db.commit()
+    # Do not recreate a deleted assignment automatically
+    deleted_assignment = (
+        db.query(Assignment)
+        .filter(Assignment.id == assignment_id, Assignment.deleted_at.isnot(None))
+        .first()
+    )
+    if deleted_assignment:
+        return None
 
-            # Instantiate Assignment model using Supabase row data
-            assignment = Assignment(
-                id=a_data["id"],
-                course_id=course_id,
-                title=a_data.get("title") or title or f"Assignment {assignment_id}",
-                description=a_data.get("description", ""),
-                max_score=float(a_data.get("max_score", 100.0)),
-                rubric_id=a_data.get("rubric_id") or rubric_id,
-                reference_assignment_text=a_data.get("reference_assignment_text") or reference_assignment_text,
-            )
-            # Add assignment to database session
-            db.add(assignment)
-            # Commit assignment creation to database
-            db.commit()
-            # Refresh assignment instance with generated state
-            db.refresh(assignment)
-            # Return newly synchronized assignment model
-            return assignment
-    # Handle any exceptions during Supabase lookup gracefully
-    except Exception as e:
-        # Log warning message for Supabase lookup failure
-        logger.warning(f"Assignment lookup from Supabase notice: {e}")
-
-    # Fallback assignment creation if Supabase query was not successful
-    # Begin try block for fallback creation
+    # Fallback assignment creation only if assignment ID does not exist yet
     try:
-        # Import Course model for fallback association
         from app.models.course import Course
-        # Query for any existing course in local database
-        course = db.query(Course).first()
-        # Use existing course ID or default course ID
+        course = db.query(Course).filter(Course.deleted_at.is_(None)).first()
         course_id = course.id if course else "c_default"
-        # If no course exists at all, create a default course
         if not course:
-            # Instantiate default Course entity
             course = Course(id=course_id, name="Computer Science", code="CS101")
-            # Add default course to database session
             db.add(course)
-            # Commit default course to database
             db.commit()
 
-        # Instantiate fallback Assignment record
+        resolved_max = None
+        if rubric_id:
+            rub = db.query(Rubric).filter(Rubric.id == rubric_id, Rubric.deleted_at.is_(None)).first()
+            resolved_max = compute_rubric_total_marks(rub)
+
         assignment = Assignment(
             id=assignment_id,
             course_id=course_id,
             title=title or f"Assignment {assignment_id}",
             description="Active assignment payload",
-            max_score=100.0,
+            max_score=resolved_max if resolved_max is not None else 100.0,
             rubric_id=rubric_id,
             reference_assignment_text=reference_assignment_text or "Benchmark Reference Solution: Implement robust algorithms with clean modularity and comprehensive test coverage.",
         )
-        # Add fallback assignment to database session
         db.add(assignment)
-        # Commit fallback assignment to database
         db.commit()
-        # Refresh fallback assignment instance
         db.refresh(assignment)
-        # Return created fallback assignment
         return assignment
-    # Catch any error during fallback creation
     except Exception as create_err:
-        # Log error indicating fallback creation failure
         logger.error(f"Failed to create assignment fallback for {assignment_id}: {create_err}")
-        # Return None if fallback creation fails
         return None
 
 
@@ -554,32 +504,16 @@ def run_evaluation_batch_logic(
 
         # Determine target rubric ID from argument or assignment definition
         target_rubric_id = rubric_id or (assignment.rubric_id if assignment else None)
-        # Initialize list to hold rubric criteria definitions
         rubric_criteria_list: List[Dict[str, Any]] = []
+        local_rubric: Optional[Rubric] = None
 
-        # Check Supabase rubrics or local DB
-        # If rubric ID is provided, check Supabase first
         if target_rubric_id:
-            # Begin try block for Supabase rubric fetch
-            try:
-                # Fetch rubric data from Supabase service
-                sb_rubric = supabase_service.get_rubric(target_rubric_id)
-                # Verify if rubric contains criteria list
-                if sb_rubric and sb_rubric.get("criteria"):
-                    # Assign criteria list from Supabase
-                    rubric_criteria_list = sb_rubric["criteria"]
-            # Handle Supabase rubric fetch error gracefully
-            except Exception as r_err:
-                # Log warning notice for failed Supabase rubric fetch
-                logger.warning(f"Rubric fetch notice from Supabase: {r_err}")
-
-        # If Supabase had no criteria, check local database
-        if not rubric_criteria_list and target_rubric_id:
-            # Query local database for Rubric entity
-            local_rubric = db.query(Rubric).filter(Rubric.id == target_rubric_id).first()
-            # If local rubric exists with criteria, extract them
+            local_rubric = (
+                db.query(Rubric)
+                .filter(Rubric.id == target_rubric_id, Rubric.deleted_at.is_(None))
+                .first()
+            )
             if local_rubric and local_rubric.criteria:
-                # Build formatted criteria dictionary list from local model preserving teacher levels
                 rubric_criteria_list = [
                     {
                         "id": c.id,
@@ -587,8 +521,8 @@ def run_evaluation_batch_logic(
                         "criterion_name": c.criterion_name or c.name or "Criterion",
                         "description": c.description or "",
                         "weight": c.weight or 25.0,
-                        "max_score": c.max_points or c.max_score or 4.0,
-                        "max_points": c.max_points or c.max_score or 4.0,
+                        "max_score": get_criterion_max_points(c),
+                        "max_points": get_criterion_max_points(c),
                         "levels": c.levels or [],
                     }
                     for c in local_rubric.criteria
@@ -607,70 +541,17 @@ def run_evaluation_batch_logic(
                 ]
 
         # 3. Ensure Qdrant collection submissions_{assignment_id}
-        # Derive collection name for this assignment
         collection_name = vector_service.get_collection_name(assignment_id)
-        # Ensure Qdrant collection exists or create it
         vector_service.ensure_collection(collection_name=collection_name, assignment_id=assignment_id)
 
-        # 4. Resolve Target Submissions
-        # Query local database for submissions belonging to this assignment
-        query = db.query(Submission).filter(Submission.assignment_id == assignment_id)
-        # Filter by specific submission IDs if provided
+        # 4. Resolve Active Target Submissions from PostgreSQL
+        query = db.query(Submission).filter(
+            Submission.assignment_id == assignment_id,
+            Submission.deleted_at.is_(None),
+        )
         if submission_ids:
-            # Apply IN filter for matching IDs
             query = query.filter(Submission.id.in_(submission_ids))
-        # Execute query and retrieve submissions list
         submissions: List[Submission] = query.all()
-
-        # If not present in local DB, fetch from Supabase
-        # Check if local query returned no submissions
-        if not submissions:
-            # Begin try block to query Supabase submissions
-            try:
-                # Query Supabase table for submissions with matching assignment ID
-                sb_query = supabase.table("submissions").select("*").eq("assignment_id", assignment_id)
-                # Filter by submission IDs if specified
-                if submission_ids:
-                    # Apply in filter on ID column in Supabase query
-                    sb_query = sb_query.in_("id", submission_ids)
-                # Execute Supabase query
-                sb_res = sb_query.execute()
-                # Iterate over retrieved rows and mirror into local database
-                for row in (sb_res.data or []):
-                    # Instantiate local Submission model from Supabase row
-                    s = Submission(
-                        id=row["id"],
-                        classroom_id=row.get("classroom_id"),
-                        assignment_id=row["assignment_id"],
-                        student_id=row.get("student_id"),
-                        student_name_encrypted=row.get("student_name_encrypted"),
-                        student_roll_encrypted=row.get("student_roll_encrypted"),
-                        student_email_encrypted=row.get("student_email_encrypted"),
-                        file_name=row["file_name"],
-                        file_path=row.get("file_path", ""),
-                        file_url=row.get("file_url"),
-                        file_type=row.get("file_type", "pdf"),
-                        extracted_text=row.get("extracted_text"),
-                        content=row.get("content") or row.get("extracted_text") or "",
-                        file_content=row.get("file_content"),
-                        status=row.get("status", "queued"),
-                    )
-                    # Add submission to local session
-                    db.add(s)
-                # Commit mirrored submissions to local database
-                db.commit()
-                # Re-query local database for submissions
-                query = db.query(Submission).filter(Submission.assignment_id == assignment_id)
-                # Re-apply ID filter if specified
-                if submission_ids:
-                    # Filter by submission IDs
-                    query = query.filter(Submission.id.in_(submission_ids))
-                # Execute query to populate submissions list
-                submissions = query.all()
-            # Handle Supabase query errors gracefully
-            except Exception as sb_err:
-                # Log warning for Supabase submissions fetch failure
-                logger.warning(f"Error fetching submissions from Supabase: {sb_err}")
 
         # Compute total count of submissions to evaluate
         total = len(submissions)
@@ -722,9 +603,64 @@ def run_evaluation_batch_logic(
             else kwargs.get("reference_assignment_text")
         )
         assignment_title = assignment.title if assignment else f"Assignment {assignment_id}"
-        assign_max_score = assignment.max_score if assignment and assignment.max_score else 100.0
+        assign_max_score = (
+            compute_rubric_total_marks(
+                local_rubric,
+                criteria=rubric_criteria_list,
+                fallback_max_score=assignment.max_score if assignment else None,
+            )
+            or 100.0
+        )
         has_rubric = bool(rubric_criteria_list and len(rubric_criteria_list) > 0)
         has_reference = bool(reference_solution and len(reference_solution.strip()) > 0)
+
+        def _upsert_draft_grade(
+            *,
+            submission_id: str,
+            score_value: Optional[float],
+            criteria_scores: List[Dict[str, Any]],
+            criteria_breakdown: List[Dict[str, Any]],
+            plagiarism_report: Dict[str, Any],
+            feedback: str,
+            status_val: str,
+        ) -> None:
+            """Create or update a DraftGrade record in SQLAlchemy using native Python types."""
+            now_utc = datetime.utcnow()
+            existing_draft = db.query(DraftGrade).filter(DraftGrade.submission_id == submission_id).first()
+            if existing_draft:
+                existing_draft.final_score = None
+                existing_draft.total_score = score_value
+                existing_draft.suggested_score = score_value
+                existing_draft.max_score = assign_max_score
+                existing_draft.criteria_scores = criteria_scores
+                existing_draft.criteria_breakdown = criteria_breakdown
+                existing_draft.plagiarism_report = plagiarism_report
+                existing_draft.feedback = feedback
+                existing_draft.ai_feedback = feedback
+                existing_draft.status = status_val
+                existing_draft.ai_model = settings.GEMINI_MODEL
+                existing_draft.updated_at = now_utc
+            else:
+                db.add(
+                    DraftGrade(
+                        id=f"draft_{submission_id}",
+                        submission_id=submission_id,
+                        final_score=None,
+                        total_score=score_value,
+                        max_score=assign_max_score,
+                        suggested_score=score_value,
+                        criteria_scores=criteria_scores,
+                        criteria_breakdown=criteria_breakdown,
+                        plagiarism_report=plagiarism_report,
+                        feedback=feedback,
+                        ai_feedback=feedback,
+                        status=status_val,
+                        ai_model=settings.GEMINI_MODEL,
+                        created_at=now_utc,
+                        updated_at=now_utc,
+                    )
+                )
+            db.commit()
 
         # Build submission texts list for winnowing
         batch_sub_dicts = []
@@ -798,56 +734,21 @@ def run_evaluation_batch_logic(
                 db.commit()
 
                 reason_msg = "No text to grade"
-                draft_payload = {
-                    "id": draft_id,
-                    "submission_id": sub.id,
-                    "final_score": None,
-                    "total_score": None,
-                    "max_score": assign_max_score,
-                    "suggested_score": None,
-                    "criteria_scores": [],
-                    "criteria_breakdown": [],
-                    "plagiarism_report": {
+                _upsert_draft_grade(
+                    submission_id=sub.id,
+                    score_value=None,
+                    criteria_scores=[],
+                    criteria_breakdown=[],
+                    plagiarism_report={
                         "peer_to_peer_score": None,
                         "public_source_score": None,
                         "ai_probability": None,
                         "flagged_matches": ["Duplicate upload"] if is_dup else [],
                         "routing_reasons": [reason_msg],
                     },
-                    "feedback": reason_msg,
-                    "ai_feedback": reason_msg,
-                    "status": "needs_review",
-                    "ai_model": settings.GEMINI_MODEL,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-                try:
-                    supabase.table("draft_grades").upsert(draft_payload).execute()
-                except Exception:
-                    pass
-
-                existing_draft = db.query(DraftGrade).filter(DraftGrade.submission_id == sub.id).first()
-                if existing_draft:
-                    existing_draft.final_score = None
-                    existing_draft.total_score = None
-                    existing_draft.suggested_score = None
-                    existing_draft.status = "needs_review"
-                    existing_draft.feedback = reason_msg
-                    existing_draft.criteria_scores = []
-                else:
-                    db.add(DraftGrade(**draft_payload))
-                db.commit()
-
-                try:
-                    supabase.table("submissions").update({
-                        "status": "needs_review",
-                        "similarity_score": None,
-                        "ai_content_probability": None,
-                        "web_plagiarism_score": None,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }).eq("id", sub.id).execute()
-                except Exception:
-                    pass
+                    feedback=reason_msg,
+                    status_val="needs_review",
+                )
 
                 evaluated_count += 1
                 continue
@@ -862,44 +763,21 @@ def run_evaluation_batch_logic(
                 sub.web_plagiarism_score = None
                 db.commit()
 
-                draft_payload = {
-                    "id": draft_id,
-                    "submission_id": sub.id,
-                    "total_score": None,
-                    "max_score": assign_max_score,
-                    "suggested_score": None,
-                    "criteria_scores": [],
-                    "criteria_breakdown": [],
-                    "plagiarism_report": {
+                _upsert_draft_grade(
+                    submission_id=sub.id,
+                    score_value=None,
+                    criteria_scores=[],
+                    criteria_breakdown=[],
+                    plagiarism_report={
                         "peer_to_peer_score": sim_score,
                         "public_source_score": None,
                         "ai_probability": None,
                         "flagged_matches": ["Duplicate upload"] if is_dup else [],
                         "routing_reasons": [block_msg],
                     },
-                    "feedback": block_msg,
-                    "ai_feedback": block_msg,
-                    "status": "needs_review",
-                    "ai_model": settings.GEMINI_MODEL,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-                try:
-                    supabase.table("draft_grades").upsert(draft_payload).execute()
-                except Exception:
-                    pass
-
-                existing_draft = db.query(DraftGrade).filter(DraftGrade.submission_id == sub.id).first()
-                if existing_draft:
-                    existing_draft.final_score = None
-                    existing_draft.total_score = None
-                    existing_draft.suggested_score = None
-                    existing_draft.status = "needs_review"
-                    existing_draft.feedback = block_msg
-                    existing_draft.criteria_scores = []
-                else:
-                    db.add(DraftGrade(**draft_payload))
-                db.commit()
+                    feedback=block_msg,
+                    status_val="needs_review",
+                )
                 evaluated_count += 1
                 continue
 
@@ -925,45 +803,21 @@ def run_evaluation_batch_logic(
                 db.commit()
 
                 fail_msg = f"Grading failed: {err_detail}"
-                draft_payload = {
-                    "id": draft_id,
-                    "submission_id": sub.id,
-                    "final_score": None,
-                    "total_score": None,
-                    "max_score": assign_max_score,
-                    "suggested_score": None,
-                    "criteria_scores": [],
-                    "criteria_breakdown": [],
-                    "plagiarism_report": {
+                _upsert_draft_grade(
+                    submission_id=sub.id,
+                    score_value=None,
+                    criteria_scores=[],
+                    criteria_breakdown=[],
+                    plagiarism_report={
                         "peer_to_peer_score": sim_score,
                         "public_source_score": None,
                         "ai_probability": None,
                         "flagged_matches": ["Duplicate upload"] if is_dup else [],
                         "routing_reasons": [fail_msg],
                     },
-                    "feedback": fail_msg,
-                    "ai_feedback": fail_msg,
-                    "status": "grading_failed",
-                    "ai_model": settings.GEMINI_MODEL,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-                try:
-                    supabase.table("draft_grades").upsert(draft_payload).execute()
-                except Exception:
-                    pass
-
-                existing_draft = db.query(DraftGrade).filter(DraftGrade.submission_id == sub.id).first()
-                if existing_draft:
-                    existing_draft.final_score = None
-                    existing_draft.total_score = None
-                    existing_draft.suggested_score = None
-                    existing_draft.status = "grading_failed"
-                    existing_draft.feedback = fail_msg
-                    existing_draft.criteria_scores = []
-                else:
-                    db.add(DraftGrade(**draft_payload))
-                db.commit()
+                    feedback=fail_msg,
+                    status_val="grading_failed",
+                )
                 evaluated_count += 1
                 continue
 
@@ -995,42 +849,15 @@ def run_evaluation_batch_logic(
                 "routing_reasons": eval_dict.get("routing_reasons", []),
             }
 
-            draft_payload = {
-                "id": draft_id,
-                "submission_id": sub.id,
-                "total_score": calculated_score,
-                "max_score": assign_max_score,
-                "suggested_score": calculated_score,
-                "criteria_scores": criteria_payload,
-                "criteria_breakdown": criteria_payload,
-                "plagiarism_report": plagiarism_payload,
-                "feedback": overall_feedback,
-                "ai_feedback": overall_feedback,
-                "status": grade_status,
-                "ai_model": settings.GEMINI_MODEL,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-            try:
-                supabase.table("draft_grades").upsert(draft_payload).execute()
-            except Exception as sb_err:
-                logger.warning(f"Supabase draft grade upsert notice: {sb_err}")
-
-            existing_draft = db.query(DraftGrade).filter(DraftGrade.submission_id == sub.id).first()
-            if existing_draft:
-                existing_draft.total_score = calculated_score
-                existing_draft.suggested_score = calculated_score
-                existing_draft.max_score = assign_max_score
-                existing_draft.criteria_scores = criteria_payload
-                existing_draft.criteria_breakdown = criteria_payload
-                existing_draft.plagiarism_report = plagiarism_payload
-                existing_draft.feedback = overall_feedback
-                existing_draft.ai_feedback = overall_feedback
-                existing_draft.status = grade_status
-                existing_draft.ai_model = settings.GEMINI_MODEL
-            else:
-                db.add(DraftGrade(**draft_payload))
+            _upsert_draft_grade(
+                submission_id=sub.id,
+                score_value=calculated_score,
+                criteria_scores=criteria_payload,
+                criteria_breakdown=criteria_payload,
+                plagiarism_report=plagiarism_payload,
+                feedback=overall_feedback,
+                status_val=grade_status,
+            )
 
             # Update submission record
             sub.status = "completed"
@@ -1038,17 +865,6 @@ def run_evaluation_batch_logic(
             sub.ai_content_probability = None
             sub.web_plagiarism_score = None
             db.commit()
-
-            try:
-                supabase.table("submissions").update({
-                    "status": "completed",
-                    "similarity_score": sim_score,
-                    "ai_content_probability": None,
-                    "web_plagiarism_score": None,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }).eq("id", sub.id).execute()
-            except Exception as sb_err:
-                logger.warning(f"Supabase submission update notice: {sb_err}")
 
             # Increment evaluated submissions counter
             evaluated_count += 1

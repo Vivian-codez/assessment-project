@@ -31,8 +31,6 @@ _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 _ENV_FILE_PATH = os.path.join(_BACKEND_DIR, ".env")
 # Define tuple of env files to search in priority order
 _ENV_FILES = (_ENV_FILE_PATH, ".env")
-# Compute default SQLite database file path normalized with forward slashes
-_DEFAULT_DB_PATH = os.path.join(_BACKEND_DIR, "verism.db").replace("\\", "/")
 
 
 # Configuration class defining application environment variables and default values

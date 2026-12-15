@@ -384,7 +384,7 @@ export function ReviewAssistantModal({
             {submission && (
               <div className="rounded-xl border border-line bg-muted/20 p-3 text-xs">
                 <span className="font-semibold text-foreground">Target Student: </span>
-                <span>{submission.student} ({submission.roll}) — Suggested Score: {submission.score}/100</span>
+                <span>{submission.student} ({submission.roll}) — Suggested Score: {submission.score}/{submission.max_score ?? "—"}</span>
               </div>
             )}
 

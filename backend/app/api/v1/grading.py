@@ -57,27 +57,36 @@ def get_review_queue(
 
     Every item requires teacher stamp before finalization.
     """
-    # Build query filtering submissions by assignment ID
-    query = db.query(Submission).filter(Submission.assignment_id == assignment_id)
-    # Check if a status filter was specified
+    # Build query filtering active submissions by assignment ID
+    query = db.query(Submission).filter(
+        Submission.assignment_id == assignment_id,
+        Submission.deleted_at.is_(None),
+    )
     if status_filter:
-        # Filter query by matching submission status
         query = query.filter(Submission.status == status_filter)
-    # Execute query to fetch all matching submissions
     submissions = query.all()
 
-    # Initialize results list for formatted submission responses
-    results = []
-    # Iterate through retrieved submissions
-    for s in submissions:
-        # Default submission score to 0.0
-        score = 0.0
-        # Check if submission has an associated draft grade
-        if s.draft_grade:
-            # Use final score if teacher stamped, otherwise suggested score
-            score = s.draft_grade.final_score if s.draft_grade.final_score is not None else s.draft_grade.suggested_score
+    from app.models.assignment import Assignment
+    from app.models.rubric import Rubric
+    from app.services.rubric_utils import compute_rubric_total_marks
 
-        # Append formatted SubmissionResponse schema to results list
+    assign = db.query(Assignment).filter(Assignment.id == assignment_id).first()
+    assign_max_score = assign.max_score if assign else None
+    if assign and assign.rubric_id:
+        rub = db.query(Rubric).filter(Rubric.id == assign.rubric_id, Rubric.deleted_at.is_(None)).first()
+        if rub:
+            rub_total = compute_rubric_total_marks(rub, fallback_max_score=assign.max_score)
+            if rub_total is not None and rub_total > 0:
+                assign_max_score = rub_total
+
+    results = []
+    for s in submissions:
+        score = None
+        max_s = assign_max_score
+        if s.draft_grade:
+            score = s.draft_grade.final_score if s.draft_grade.final_score is not None else s.draft_grade.suggested_score
+            max_s = assign_max_score or s.draft_grade.max_score
+
         results.append(
             SubmissionResponse(
                 id=s.id,
@@ -87,13 +96,13 @@ def get_review_queue(
                 file_name=s.file_name,
                 status=s.status,
                 score=score,
-                similarity=s.similarity_score or 0.0,
-                ai_content=s.ai_content_probability or 0.0,
-                web_plagiarism=s.web_plagiarism_score or 0.0,
+                max_score=max_s,
+                similarity=s.similarity_score,
+                ai_content=s.ai_content_probability,
+                web_plagiarism=s.web_plagiarism_score,
                 created_at=s.created_at,
             )
         )
-    # Return list of formatted submission review items
     return results
 
 
@@ -110,87 +119,51 @@ def get_submission_review_detail(
     """Retrieve complete review workspace details including rubric scores,
     matching phrases, AI rationale, and 3-way plagiarism metrics.
     """
-    # Query local database for submission by ID
-    sub = db.query(Submission).filter(Submission.id == submission_id).first()
-    # If submission is not found locally, attempt sync from Supabase
-    if not sub:
-        # Check Supabase
-        # Begin try block for remote lookup
-        try:
-            # Import Supabase client
-            from app.core.supabase import supabase
-            # Query Supabase submissions table by ID
-            res = supabase.table("submissions").select("*").eq("id", submission_id).execute()
-            # If submission row found remotely, instantiate local model
-            if res.data:
-                # Extract first matching row dictionary
-                row = res.data[0]
-                # Instantiate Submission model with remote row attributes
-                sub = Submission(
-                    id=row["id"],
-                    assignment_id=row["assignment_id"],
-                    student_name_encrypted=row["student_name_encrypted"],
-                    student_roll_encrypted=row["student_roll_encrypted"],
-                    student_email_encrypted=row.get("student_email_encrypted"),
-                    file_name=row["file_name"],
-                    file_path=row.get("file_path", ""),
-                    file_url=row.get("file_url"),
-                    file_type=row.get("file_type", "pdf"),
-                    extracted_text=row.get("extracted_text"),
-                    content=row.get("content") or row.get("extracted_text") or "",
-                    file_content=row.get("file_content"),
-                    similarity_score=float(row.get("similarity_score") or 0.0),
-                    ai_content_probability=float(row.get("ai_content_probability") or 0.0),
-                    web_plagiarism_score=float(row.get("web_plagiarism_score") or 0.0),
-                    web_sources=row.get("web_sources") or [],
-                    status=row.get("status", "pending"),
-                )
-                # Add submission to database session
-                db.add(sub)
-                # Commit mirrored submission to database
-                db.commit()
-                # Refresh submission model instance
-                db.refresh(sub)
-        # Catch any remote lookup exceptions
-        except Exception as e:
-            # Log warning notice for failed remote submission lookup
-            logger.warning(f"Supabase lookup fallback notice: {e}")
+    sub = db.query(Submission).filter(
+        Submission.id == submission_id,
+        Submission.deleted_at.is_(None),
+    ).first()
 
-    # If submission still not found, return 404
     if not sub:
-        # Raise HTTP 404 exception indicating submission not found
         raise HTTPException(status_code=404, detail="Submission not found")
 
-    # Get associated draft grade model
+    from app.models.assignment import Assignment
+    from app.models.rubric import Rubric
+    from app.services.rubric_utils import compute_rubric_total_marks
+
+    assign = db.query(Assignment).filter(Assignment.id == sub.assignment_id).first()
+    resolved_max_score = assign.max_score if assign else None
+    if assign and assign.rubric_id:
+        rub = db.query(Rubric).filter(Rubric.id == assign.rubric_id, Rubric.deleted_at.is_(None)).first()
+        if rub:
+            rub_total = compute_rubric_total_marks(rub, fallback_max_score=assign.max_score)
+            if rub_total is not None and rub_total > 0:
+                resolved_max_score = rub_total
+
     draft = sub.draft_grade
-    # Query for any similarity match involving this submission
     matching_match = (
         db.query(SimilarityMatch)
         .filter((SimilarityMatch.submission_a_id == sub.id) | (SimilarityMatch.submission_b_id == sub.id))
         .first()
     )
 
-    # Initialize matching phrase variable as None
     matching_phrase = None
-    # Initialize list of plagiarised phrases
     plagiarised_words = []
-    # If matching match record has phrases, extract primary phrase and list
     if matching_match and matching_match.matching_phrases:
-        # Set primary matching phrase
         matching_phrase = matching_match.matching_phrases[0]
-        # Set list of plagiarized phrases
         plagiarised_words = matching_match.matching_phrases
 
-    # Extract criteria scores list from draft or default to empty list
     criteria_scores = draft.criteria_scores if draft else []
-    # Extract AI feedback text from draft or default to empty string
     ai_feedback = draft.ai_feedback if draft else ""
-    # Extract teacher feedback text from draft or default to empty string
     teacher_feedback = draft.teacher_feedback if draft else ""
-    # Determine current score from final score or suggested score
-    current_score = draft.final_score if (draft and draft.final_score is not None) else (draft.suggested_score if draft else 0.0)
+    current_score = (
+        draft.final_score
+        if (draft and draft.final_score is not None)
+        else (draft.suggested_score if draft else None)
+    )
+    if sub.status in ("needs_review", "grading_failed", "unmatched", "ready", "queued"):
+        current_score = None
 
-    # Format and return complete SubmissionDetailResponse schema
     return SubmissionDetailResponse(
         id=sub.id,
         assignment_id=sub.assignment_id,
@@ -199,9 +172,10 @@ def get_submission_review_detail(
         file_name=sub.file_name,
         status=sub.status,
         score=current_score,
-        similarity=sub.similarity_score or 0.0,
-        ai_content=sub.ai_content_probability or 0.0,
-        web_plagiarism=sub.web_plagiarism_score or 0.0,
+        max_score=resolved_max_score or (draft.max_score if draft else None),
+        similarity=sub.similarity_score,
+        ai_content=sub.ai_content_probability,
+        web_plagiarism=sub.web_plagiarism_score,
         file_url=sub.file_url,
         created_at=sub.created_at,
         extracted_text=sub.extracted_text,
@@ -217,65 +191,18 @@ def get_submission_review_detail(
 
 # Route handler to trigger on-demand evaluation of a single submission
 @router.post("/submissions/{submission_id}/evaluate", response_model=SubmissionDetailResponse)
-# Define endpoint function accepting submission ID, db session, and authenticated instructor
 def evaluate_single_submission(
-    # Submission ID path parameter
     submission_id: str,
-    # Injected database session dependency
     db: Session = Depends(get_db),
-    # Injected authenticated instructor dependency
     instructor: Instructor = Depends(get_current_instructor),
 ):
-    # Docstring explaining on-demand single submission evaluation
     """Trigger on-demand 3-way plagiarism and autograding evaluation for a single submission."""
-    # Query local database for submission by ID
-    sub = db.query(Submission).filter(Submission.id == submission_id).first()
-    # If submission is not found locally, attempt sync from Supabase
-    if not sub:
-        # Begin try block for remote lookup
-        try:
-            # Import Supabase client
-            from app.core.supabase import supabase
-            # Query Supabase submissions table by ID
-            res = supabase.table("submissions").select("*").eq("id", submission_id).execute()
-            # If submission row found remotely, instantiate local model
-            if res.data:
-                # Extract first matching row dictionary
-                row = res.data[0]
-                # Instantiate Submission model
-                sub = Submission(
-                    id=row["id"],
-                    assignment_id=row["assignment_id"],
-                    student_name_encrypted=row["student_name_encrypted"],
-                    student_roll_encrypted=row["student_roll_encrypted"],
-                    student_email_encrypted=row.get("student_email_encrypted"),
-                    file_name=row["file_name"],
-                    file_path=row.get("file_path", ""),
-                    file_url=row.get("file_url"),
-                    file_type=row.get("file_type", "pdf"),
-                    extracted_text=row.get("extracted_text"),
-                    content=row.get("content") or row.get("extracted_text") or "",
-                    file_content=row.get("file_content"),
-                    similarity_score=float(row.get("similarity_score") or 0.0),
-                    ai_content_probability=float(row.get("ai_content_probability") or 0.0),
-                    web_plagiarism_score=float(row.get("web_plagiarism_score") or 0.0),
-                    web_sources=row.get("web_sources") or [],
-                    status=row.get("status", "pending"),
-                )
-                # Add submission to database session
-                db.add(sub)
-                # Commit mirrored submission to database
-                db.commit()
-                # Refresh submission model instance
-                db.refresh(sub)
-        # Catch any remote lookup exceptions
-        except Exception as e:
-            # Log warning notice for failed remote submission lookup
-            logger.warning(f"Supabase submission lookup notice: {e}")
+    sub = db.query(Submission).filter(
+        Submission.id == submission_id,
+        Submission.deleted_at.is_(None),
+    ).first()
 
-    # Check if submission is still not found
     if not sub:
-        # Raise HTTP 404 exception indicating submission not found
         raise HTTPException(status_code=404, detail="Submission not found")
 
     # Import gemini_service for AI evaluation
