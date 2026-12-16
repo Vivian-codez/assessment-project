@@ -432,6 +432,53 @@ class SupabaseService:
         # Return None if file could not be retrieved from any source
         return None
 
+    def delete_file_from_storage(
+        self,
+        file_url_or_path: Optional[str],
+        bucket_name: str = "submissions",
+    ) -> bool:
+        """Delete an uploaded file from local disk and Supabase Storage."""
+        if not file_url_or_path:
+            return False
+
+        deleted_any = False
+
+        # 1. Delete from local disk if it exists
+        local_candidate = file_url_or_path
+        if isinstance(local_candidate, str) and local_candidate.startswith("/uploads/"):
+            local_candidate = os.path.join(_UPLOADS_DIR, local_candidate[len("/uploads/"):])
+        if isinstance(local_candidate, str) and os.path.isfile(local_candidate):
+            try:
+                os.remove(local_candidate)
+                deleted_any = True
+                logger.info(f"Deleted local storage file: {local_candidate}")
+            except Exception as exc:
+                logger.warning(f"Failed deleting local storage file {local_candidate}: {exc}")
+
+        # 2. Delete from Supabase Storage if enabled
+        if settings.USE_SUPABASE and getattr(self, "client", None):
+            try:
+                storage_path = None
+                if isinstance(file_url_or_path, str):
+                    marker = f"/storage/v1/object/public/{bucket_name}/"
+                    if marker in file_url_or_path:
+                        storage_path = file_url_or_path.split(marker, 1)[-1]
+                    elif file_url_or_path.startswith("/uploads/"):
+                        storage_path = file_url_or_path[len("/uploads/"):]
+                    elif not file_url_or_path.startswith(("http", "memory://")):
+                        # Local disk path e.g. .../uploads/<assignment_id>/<filename>
+                        norm = file_url_or_path.replace("\\", "/")
+                        if "/uploads/" in norm:
+                            storage_path = norm.split("/uploads/", 1)[-1]
+                if storage_path:
+                    self.client.storage.from_(bucket_name).remove([storage_path])
+                    deleted_any = True
+                    logger.info(f"Deleted Supabase storage object: {bucket_name}/{storage_path}")
+            except Exception as exc:
+                logger.debug(f"Supabase storage delete notice for {file_url_or_path}: {exc}")
+
+        return deleted_any
+
     # =========================================================================
     # Assignment Details
     # =========================================================================

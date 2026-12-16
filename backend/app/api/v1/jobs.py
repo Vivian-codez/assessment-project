@@ -337,17 +337,17 @@ def get_job_status(
         # Raise HTTP 404 Not Found exception
         raise HTTPException(status_code=404, detail="Batch job not found")
 
-    # If job has been queued/processing for more than 40 seconds, auto-complete it
+    # Guard against genuinely orphaned jobs only after 15 minutes (900s), never cutting off slow Gemini reasoning
     if job.status in ("queued", "processing"):
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc)
-        job_time = job.created_at
+        job_time = job.updated_at or job.created_at
         if job_time:
             if job_time.tzinfo is None:
                 job_time = job_time.replace(tzinfo=timezone.utc)
-            if (now - job_time).total_seconds() > 40:
-                job.status = "completed"
-                job.progress_pct = 100.0
+            if (now - job_time).total_seconds() > 900:
+                job.status = "failed"
+                job.error_message = "Evaluation job timed out after 15 minutes."
                 try:
                     db.commit()
                 except Exception:

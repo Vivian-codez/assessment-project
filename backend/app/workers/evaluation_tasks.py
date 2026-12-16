@@ -589,6 +589,8 @@ def run_evaluation_batch_logic(
 
         # Initialize counter for successfully evaluated submissions
         evaluated_count = 0
+        # Initialize counter for failed evaluations
+        failed_count = 0
         # Initialize counter for detected similarity flags
         similarity_flags_count = 0
 
@@ -685,6 +687,9 @@ def run_evaluation_batch_logic(
         # 6. Process each submission sequentially with strict JSON grading and pure arithmetic
         for idx, sub in enumerate(submissions):
             logger.info(f"Evaluating submission [{idx + 1}/{total}]: {sub.id} ({sub.file_name})")
+            sub.status = "processing"
+            sub.evaluation_status = "processing"
+            db.commit()
 
             if task_instance:
                 task_instance.update_state(
@@ -698,228 +703,250 @@ def run_evaluation_batch_logic(
                     },
                 )
 
-            # a. Resolve text content
-            extracted_text = sub.extracted_text or sub.content or ""
-            if extracted_text.startswith("[Could not read this file"):
-                extracted_text = ""
-                sub.extracted_text = ""
-                sub.content = ""
-                db.commit()
+            try:
+                # a. Resolve text content
+                extracted_text = sub.extracted_text or sub.content or ""
+                if extracted_text.startswith("[Could not read this file"):
+                    extracted_text = ""
+                    sub.extracted_text = ""
+                    sub.content = ""
+                    db.commit()
 
-            text_len = len(extracted_text.strip())
-            p_data = peer_analysis.get(sub.id, {})
-            is_dup = p_data.get("is_duplicate", False)
-            sim_score = p_data.get("similarity_score")
-            draft_id = f"draft_{sub.id}"
+                text_len = len(extracted_text.strip())
+                p_data = peer_analysis.get(sub.id, {})
+                is_dup = p_data.get("is_duplicate", False)
+                sim_score = p_data.get("similarity_score")
 
-            # Step 1 structured audit log
-            logger.info(
-                f"[GRADING-STEP1-AUDIT] sub_id={sub.id} file={sub.file_name} "
-                f"extracted_text_length={text_len} first_200={repr(extracted_text[:200])} "
-                f"rubric_loaded={has_rubric} criteria_count={len(rubric_criteria_list)} "
-                f"has_reference={has_reference} is_duplicate={is_dup} "
-                f"winnowing_fps={p_data.get('fingerprints_count', 0)} "
-                f"matched_fps={p_data.get('matched_fingerprints_count', 0)} "
-                f"peer_sim={sim_score}"
-            )
-
-            # STEP 2 Rule 1: Text empty or under ~50 characters, or unreadable scan placeholder
-            is_placeholder = bool(extracted_text and extracted_text.strip().startswith("[Could not read this file"))
-            if text_len < 50 or is_placeholder:
-                logger.info(f"[EVAL] Submission {sub.id} text under 50 chars or unreadable placeholder ({text_len}). Setting needs_review.")
-                sub.status = "needs_review"
-                sub.similarity_score = None
-                sub.ai_content_probability = None
-                sub.web_plagiarism_score = None
-                db.commit()
-
-                reason_msg = "No text to grade"
-                _upsert_draft_grade(
-                    submission_id=sub.id,
-                    score_value=None,
-                    criteria_scores=[],
-                    criteria_breakdown=[],
-                    plagiarism_report={
-                        "peer_to_peer_score": None,
-                        "public_source_score": None,
-                        "ai_probability": None,
-                        "flagged_matches": ["Duplicate upload"] if is_dup else [],
-                        "routing_reasons": [reason_msg],
-                    },
-                    feedback=reason_msg,
-                    status_val="needs_review",
+                # Step 1 structured audit log
+                logger.info(
+                    f"[GRADING-STEP1-AUDIT] sub_id={sub.id} file={sub.file_name} "
+                    f"extracted_text_length={text_len} first_200={repr(extracted_text[:200])} "
+                    f"rubric_loaded={has_rubric} criteria_count={len(rubric_criteria_list)} "
+                    f"has_reference={has_reference} is_duplicate={is_dup} "
+                    f"winnowing_fps={p_data.get('fingerprints_count', 0)} "
+                    f"matched_fps={p_data.get('matched_fingerprints_count', 0)} "
+                    f"peer_sim={sim_score}"
                 )
 
-                evaluated_count += 1
-                continue
+                # STEP 2 Rule 1: Text empty or under ~50 characters, or unreadable scan placeholder
+                is_placeholder = bool(extracted_text and extracted_text.strip().startswith("[Could not read this file"))
+                if text_len < 50 or is_placeholder:
+                    logger.info(f"[EVAL] Submission {sub.id} text under 50 chars or unreadable placeholder ({text_len}). Setting needs_review.")
+                    sub.status = "needs_review"
+                    sub.evaluation_status = "failed"
+                    sub.similarity_score = None
+                    sub.ai_content_probability = None
+                    sub.web_plagiarism_score = None
+                    db.commit()
 
-            # STEP 2 Rule 2: If no rubric or reference exists:
-            if not has_rubric or not has_reference:
-                block_msg = "Grading blocked: Assignment requires both an attached evaluation rubric and reference solution."
-                logger.warning(f"[EVAL] Submission {sub.id} blocked: {block_msg}")
-                sub.status = "needs_review"
-                sub.similarity_score = sim_score
-                sub.ai_content_probability = None
-                sub.web_plagiarism_score = None
-                db.commit()
+                    reason_msg = "No text to grade"
+                    _upsert_draft_grade(
+                        submission_id=sub.id,
+                        score_value=None,
+                        criteria_scores=[],
+                        criteria_breakdown=[],
+                        plagiarism_report={
+                            "peer_to_peer_score": None,
+                            "public_source_score": None,
+                            "ai_probability": None,
+                            "flagged_matches": ["Duplicate upload"] if is_dup else [],
+                            "routing_reasons": [reason_msg],
+                        },
+                        feedback=reason_msg,
+                        status_val="needs_review",
+                    )
+                    evaluated_count += 1
+                    continue
 
-                _upsert_draft_grade(
-                    submission_id=sub.id,
-                    score_value=None,
-                    criteria_scores=[],
-                    criteria_breakdown=[],
-                    plagiarism_report={
-                        "peer_to_peer_score": sim_score,
-                        "public_source_score": None,
-                        "ai_probability": None,
-                        "flagged_matches": ["Duplicate upload"] if is_dup else [],
-                        "routing_reasons": [block_msg],
-                    },
-                    feedback=block_msg,
-                    status_val="needs_review",
+                # STEP 2 Rule 2: If no rubric or reference exists:
+                if not has_rubric or not has_reference:
+                    block_msg = "Grading blocked: Assignment requires both an attached evaluation rubric and reference solution."
+                    logger.warning(f"[EVAL] Submission {sub.id} blocked: {block_msg}")
+                    sub.status = "needs_review"
+                    sub.evaluation_status = "failed"
+                    sub.similarity_score = sim_score
+                    sub.ai_content_probability = None
+                    sub.web_plagiarism_score = None
+                    db.commit()
+
+                    _upsert_draft_grade(
+                        submission_id=sub.id,
+                        score_value=None,
+                        criteria_scores=[],
+                        criteria_breakdown=[],
+                        plagiarism_report={
+                            "peer_to_peer_score": sim_score,
+                            "public_source_score": None,
+                            "ai_probability": None,
+                            "flagged_matches": ["Duplicate upload"] if is_dup else [],
+                            "routing_reasons": [block_msg],
+                        },
+                        feedback=block_msg,
+                        status_val="needs_review",
+                    )
+                    evaluated_count += 1
+                    continue
+
+                # STEP 2 Rule 3: Gemini autograding with pure arithmetic & 3-way integrity audit
+                peer_corpus_items = [
+                    f"Peer Entry #{p_idx + 1} (id={p_item['id']}):\n{(p_item.get('text') or '')[:2500]}"
+                    for p_idx, p_item in enumerate(batch_sub_dicts)
+                    if p_item.get("id") != sub.id and (p_item.get("text") or "").strip()
+                ]
+                peer_corpus_text = "\n---\n".join(peer_corpus_items[:6]) if peer_corpus_items else None
+
+                eval_dict = gemini_service.evaluate_with_phase5_prompt(
+                    submission_text=extracted_text,
+                    rubric_criteria=rubric_criteria_list,
+                    assignment_instructions=assignment.description or "" if assignment else "",
+                    reference_solution=reference_solution,
+                    filename=sub.file_name or "submission.txt",
+                    file_format=sub.file_name.split(".")[-1] if "." in (sub.file_name or "") else "text",
+                    max_score=assign_max_score,
+                    peer_submissions_context=peer_corpus_text,
                 )
-                evaluated_count += 1
-                continue
 
-            # STEP 2 Rule 3: Gemini autograding with pure arithmetic & 3-way integrity audit
-            peer_corpus_items = [
-                f"Peer Entry #{p_idx + 1} (id={p_item['id']}):\n{(p_item.get('text') or '')[:2500]}"
-                for p_idx, p_item in enumerate(batch_sub_dicts)
-                if p_item.get("id") != sub.id and (p_item.get("text") or "").strip()
-            ]
-            peer_corpus_text = "\n---\n".join(peer_corpus_items[:6]) if peer_corpus_items else None
+                # Check if Gemini grading failed or returned invalid JSON
+                if not eval_dict.get("success", True) or eval_dict.get("score") is None:
+                    err_detail = eval_dict.get("error") or "Gemini model error or invalid JSON"
+                    logger.error(f"[EVAL] Gemini grading failed for submission {sub.id}: {err_detail}")
+                    sub.status = "grading_failed"
+                    sub.evaluation_status = "failed"
+                    sub.similarity_score = sim_score
+                    sub.ai_content_probability = None
+                    sub.web_plagiarism_score = None
+                    db.commit()
 
-            eval_dict = gemini_service.evaluate_with_phase5_prompt(
-                submission_text=extracted_text,
-                rubric_criteria=rubric_criteria_list,
-                assignment_instructions=assignment.description or "" if assignment else "",
-                reference_solution=reference_solution,
-                filename=sub.file_name or "submission.txt",
-                file_format=sub.file_name.split(".")[-1] if "." in (sub.file_name or "") else "text",
-                max_score=assign_max_score,
-                peer_submissions_context=peer_corpus_text,
-            )
+                    fail_msg = f"Grading failed: {err_detail}"
+                    _upsert_draft_grade(
+                        submission_id=sub.id,
+                        score_value=None,
+                        criteria_scores=[],
+                        criteria_breakdown=[],
+                        plagiarism_report={
+                            "peer_to_peer_score": sim_score,
+                            "public_source_score": None,
+                            "ai_probability": None,
+                            "flagged_matches": ["Duplicate upload"] if is_dup else [],
+                            "routing_reasons": [fail_msg],
+                        },
+                        feedback=fail_msg,
+                        status_val="grading_failed",
+                    )
+                    failed_count += 1
+                    evaluated_count += 1
+                    continue
 
-            # Check if Gemini grading failed or returned invalid JSON
-            if not eval_dict.get("success", True) or eval_dict.get("score") is None:
-                err_detail = eval_dict.get("error") or "Gemini model error or invalid JSON"
-                logger.error(f"[EVAL] Gemini grading failed for submission {sub.id}: {err_detail}")
-                sub.status = "grading_failed"
-                sub.similarity_score = sim_score
-                sub.ai_content_probability = None
-                sub.web_plagiarism_score = None
-                db.commit()
+                # STEP 2 Rule 4: Compute score in code as sum of criterion scores clamped to 0..max
+                calculated_score = float(eval_dict.get("score", 0.0))
+                overall_feedback = eval_dict.get("overall_feedback", "Evaluated against rubric specifications.")
+                requires_manual_review = eval_dict.get("requires_manual_review", False)
+                grade_status = "flagged" if requires_manual_review else "suggested"
 
-                fail_msg = f"Grading failed: {err_detail}"
-                _upsert_draft_grade(
-                    submission_id=sub.id,
-                    score_value=None,
-                    criteria_scores=[],
-                    criteria_breakdown=[],
-                    plagiarism_report={
-                        "peer_to_peer_score": sim_score,
-                        "public_source_score": None,
-                        "ai_probability": None,
-                        "flagged_matches": ["Duplicate upload"] if is_dup else [],
-                        "routing_reasons": [fail_msg],
-                    },
-                    feedback=fail_msg,
-                    status_val="grading_failed",
+                criteria_payload = [
+                    {
+                        "criterion_name": c.get("criterion_name"),
+                        "score": c.get("score", c.get("tier_points", 0.0)),
+                        "max": c.get("max", c.get("tier_points", 4.0)),
+                        "rationale": c.get("justification", ""),
+                        "tier_name": c.get("tier_name", ""),
+                        "evidence": c.get("evidence", []),
+                        "confidence": c.get("confidence", 1.0),
+                    }
+                    for c in eval_dict.get("criteria_evaluations", [])
+                ]
+
+                # Real computed AI/Web/Peer integrity metrics (or None if unavailable)
+                ai_pct = eval_dict.get("ai_plagiarism_percentage")
+                web_pct = eval_dict.get("web_plagiarism_percentage")
+                web_sources = eval_dict.get("web_sources") or []
+                peer_plag_words = eval_dict.get("peer_plagiarised_words") or []
+                ai_plag_words = eval_dict.get("ai_plagiarised_words") or []
+                combined_plag_words = list(dict.fromkeys([*peer_plag_words, *ai_plag_words]))
+
+                effective_peer_sim = sim_score
+                if (
+                    effective_peer_sim is None
+                    and not is_dup
+                    and len(peer_corpus_items) >= 1
+                    and len(extracted_text.split()) >= 50
+                    and eval_dict.get("peer_plagiarism_percentage") is not None
+                ):
+                    effective_peer_sim = round(max(0.0, min(100.0, float(eval_dict["peer_plagiarism_percentage"]))), 2)
+
+                flagged_matches = (
+                    ["Duplicate upload"]
+                    if is_dup
+                    else ([] if effective_peer_sim is None or effective_peer_sim < 75.0 else [f"Peer match ({effective_peer_sim}%)"])
                 )
-                evaluated_count += 1
-                continue
+                if combined_plag_words:
+                    flagged_matches.extend(combined_plag_words[:10])
 
-            # STEP 2 Rule 4: Compute score in code as sum of criterion scores clamped to 0..max
-            calculated_score = float(eval_dict.get("score", 0.0))
-            overall_feedback = eval_dict.get("overall_feedback", "Evaluated against rubric specifications.")
-            requires_manual_review = eval_dict.get("requires_manual_review", False)
-            grade_status = "flagged" if requires_manual_review else "suggested"
-
-            criteria_payload = [
-                {
-                    "criterion_name": c.get("criterion_name"),
-                    "score": c.get("score", c.get("tier_points", 0.0)),
-                    "max": c.get("max", c.get("tier_points", 4.0)),
-                    "rationale": c.get("justification", ""),
-                    "tier_name": c.get("tier_name", ""),
-                    "evidence": c.get("evidence", []),
-                    "confidence": c.get("confidence", 1.0),
+                plagiarism_payload = {
+                    "peer_to_peer_score": effective_peer_sim,
+                    "public_source_score": web_pct,
+                    "ai_probability": ai_pct,
+                    "ai_likelihood_rating": eval_dict.get("ai_likelihood_rating"),
+                    "ai_plagiarised_words": ai_plag_words,
+                    "peer_plagiarised_words": peer_plag_words,
+                    "plagiarised_words": combined_plag_words,
+                    "flagged_matches": flagged_matches,
+                    "routing_reasons": eval_dict.get("routing_reasons", []),
                 }
-                for c in eval_dict.get("criteria_evaluations", [])
-            ]
 
-            # Real computed AI/Web/Peer integrity metrics (or None if unavailable)
-            ai_pct = eval_dict.get("ai_plagiarism_percentage")
-            web_pct = eval_dict.get("web_plagiarism_percentage")
-            web_sources = eval_dict.get("web_sources") or []
-            peer_plag_words = eval_dict.get("peer_plagiarised_words") or []
-            ai_plag_words = eval_dict.get("ai_plagiarised_words") or []
-            combined_plag_words = list(dict.fromkeys([*peer_plag_words, *ai_plag_words]))
+                _upsert_draft_grade(
+                    submission_id=sub.id,
+                    score_value=calculated_score,
+                    criteria_scores=criteria_payload,
+                    criteria_breakdown=criteria_payload,
+                    plagiarism_report=plagiarism_payload,
+                    feedback=overall_feedback,
+                    status_val=grade_status,
+                )
 
-            effective_peer_sim = sim_score
-            if (
-                effective_peer_sim is None
-                and not is_dup
-                and len(peer_corpus_items) >= 1
-                and len(extracted_text.split()) >= 50
-                and eval_dict.get("peer_plagiarism_percentage") is not None
-            ):
-                effective_peer_sim = round(max(0.0, min(100.0, float(eval_dict["peer_plagiarism_percentage"]))), 2)
+                # Update submission record with final graded state
+                sub.status = "graded"
+                sub.evaluation_status = "completed"
+                sub.similarity_score = effective_peer_sim
+                sub.ai_content_probability = ai_pct
+                sub.web_plagiarism_score = web_pct
+                sub.web_sources = web_sources
+                db.commit()
 
-            flagged_matches = (
-                ["Duplicate upload"]
-                if is_dup
-                else ([] if effective_peer_sim is None or effective_peer_sim < 75.0 else [f"Peer match ({effective_peer_sim}%)"])
-            )
-            if combined_plag_words:
-                flagged_matches.extend(combined_plag_words[:10])
-
-            plagiarism_payload = {
-                "peer_to_peer_score": effective_peer_sim,
-                "public_source_score": web_pct,
-                "ai_probability": ai_pct,
-                "ai_likelihood_rating": eval_dict.get("ai_likelihood_rating"),
-                "ai_plagiarised_words": ai_plag_words,
-                "peer_plagiarised_words": peer_plag_words,
-                "plagiarised_words": combined_plag_words,
-                "flagged_matches": flagged_matches,
-                "routing_reasons": eval_dict.get("routing_reasons", []),
-            }
-
-            _upsert_draft_grade(
-                submission_id=sub.id,
-                score_value=calculated_score,
-                criteria_scores=criteria_payload,
-                criteria_breakdown=criteria_payload,
-                plagiarism_report=plagiarism_payload,
-                feedback=overall_feedback,
-                status_val=grade_status,
-            )
-
-            # Update submission record
-            sub.status = "completed"
-            sub.similarity_score = effective_peer_sim
-            sub.ai_content_probability = ai_pct
-            sub.web_plagiarism_score = web_pct
-            sub.web_sources = web_sources
-            db.commit()
-
-            # Increment evaluated submissions counter
-            evaluated_count += 1
+                evaluated_count += 1
+            except Exception as sub_err:
+                logger.error(f"[EVAL] Unexpected error grading submission {sub.id}: {sub_err}", exc_info=True)
+                try:
+                    db.rollback()
+                    sub.status = "grading_failed"
+                    sub.evaluation_status = "failed"
+                    db.commit()
+                    _upsert_draft_grade(
+                        submission_id=sub.id,
+                        score_value=None,
+                        criteria_scores=[],
+                        criteria_breakdown=[],
+                        plagiarism_report={
+                            "peer_to_peer_score": sub.similarity_score,
+                            "public_source_score": None,
+                            "ai_probability": None,
+                            "routing_reasons": [f"Grading error: {sub_err}"],
+                        },
+                        feedback=f"Grading failed: {sub_err}",
+                        status_val="grading_failed",
+                    )
+                except Exception as save_err:
+                    logger.warning(f"[EVAL] Failed to persist grading_failed status for {sub.id}: {save_err}")
+                failed_count += 1
+                evaluated_count += 1
 
             # f. Update Celery task state and real-time progress in Redis
-            # Calculate current batch progress percentage
             current_progress_pct = round(((idx + 1) / total) * 100.0, 1)
-            # Estimate remaining seconds (approx 4 seconds per submission)
             remaining_eta = max(0, int((total - (idx + 1)) * 4))
-            # Update processed items count on batch job
             job.processed_items = idx + 1
-            # Update progress percentage on batch job
             job.progress_pct = current_progress_pct
-            # Commit job progress updates to database
             db.commit()
 
-            # Update real-time progress in Redis for live UI polling
             update_assignment_progress(
                 assignment_id,
                 {
@@ -929,7 +956,7 @@ def run_evaluation_batch_logic(
                     "current_stage": "grading",
                     "progress_pct": current_progress_pct,
                     "eta_seconds": remaining_eta,
-                    "failed_count": 0,
+                    "failed_count": failed_count,
                     "current_submission": sub.id,
                     "errors": [],
                 },
@@ -949,16 +976,13 @@ def run_evaluation_batch_logic(
                 )
 
         # 6. Mark Job Complete and ready_for_review
-        # Update job status to completed
         job.status = "completed"
-        # Set job progress percentage to 100%
         job.progress_pct = 100.0
-        # Store metadata summary on batch job
         job.meta_info = {
             "similarity_flags": similarity_flags_count,
-            "ready_for_review": evaluated_count,
+            "ready_for_review": max(0, evaluated_count - failed_count),
+            "failed_count": failed_count,
         }
-        # Commit completed job state to database
         db.commit()
 
         # Update final ready_for_review state in Redis
@@ -971,7 +995,7 @@ def run_evaluation_batch_logic(
                 "current_stage": "ready_for_review",
                 "progress_pct": 100.0,
                 "eta_seconds": 0,
-                "failed_count": 0,
+                "failed_count": failed_count,
                 "errors": [],
             },
         )

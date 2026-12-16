@@ -131,11 +131,15 @@ async def lifespan(app: FastAPI):
         db_health = check_db_health()
         # Verify if database connection was successfully established
         if db_health.get("connected"):
-            # Log successful database connection and latency
-            logger.info(
-                f"[STARTUP] Database connection verified ({db_health.get('dialect')}, "
-                f"latency: {db_health.get('latency_ms')}ms). Schema managed via Alembic migrations."
-            )
+            # Ensure all ORM tables exist on fresh PostgreSQL/Supabase deployments
+            try:
+                Base.metadata.create_all(bind=engine)
+                logger.info(
+                    f"[STARTUP] Database connection verified ({db_health.get('dialect')}, "
+                    f"latency: {db_health.get('latency_ms')}ms) and schema tables synchronized."
+                )
+            except Exception as ddl_err:
+                logger.warning(f"[STARTUP] Schema table sync notice: {ddl_err}")
         # Handle unhealthy database state
         else:
             # Log critical warning with error details

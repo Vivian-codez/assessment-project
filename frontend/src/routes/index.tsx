@@ -635,7 +635,7 @@ export function VerismApp({ initialView = "dashboard" }: { initialView?: ViewKey
   const pollBatchJob = (jobId: string, targetId: string) => {
     let currentProg = 15;
     let pollAttempts = 0;
-    const maxPollAttempts = 15; // 15 * 1200ms ~= 18s max timeout
+    const maxPollAttempts = 120; // 120 * 1500ms = 3 min window for deep Gemini reasoning
     const pollTimer = window.setInterval(async () => {
       pollAttempts++;
       try {
@@ -643,12 +643,27 @@ export function VerismApp({ initialView = "dashboard" }: { initialView?: ViewKey
         if (status.progress_pct > currentProg) {
           currentProg = Math.max(currentProg, Math.round(status.progress_pct));
         } else if (currentProg < 92) {
-          currentProg = Math.min(92, currentProg + 8);
+          currentProg = Math.min(92, currentProg + 4);
         }
         setProcessingProgress(currentProg);
 
+        if (pollAttempts % 4 === 0) {
+          loadSubmissions(targetId).catch(() => {});
+        }
+
+        const isFailed = status.status === "failed" || status.status === "FAILURE";
         const isDone = status.status === "completed" || status.status === "SUCCESS" || pollAttempts >= maxPollAttempts;
-        if (isDone) {
+        if (isFailed) {
+          window.clearInterval(pollTimer);
+          setIsProcessing(false);
+          setProcessingAssignmentId("");
+          await loadSubmissions(targetId);
+          await loadSimilarity(targetId);
+          showToast(
+            status.error_message ? `Evaluation failed: ${status.error_message}` : "Evaluation job failed.",
+            "error"
+          );
+        } else if (isDone) {
           window.clearInterval(pollTimer);
           setProcessingProgress(100);
           setTimeout(async () => {
@@ -661,22 +676,17 @@ export function VerismApp({ initialView = "dashboard" }: { initialView?: ViewKey
               "success"
             );
           }, 400);
-        } else if (status.status === "failed" || status.status === "FAILURE") {
-          window.clearInterval(pollTimer);
-          setIsProcessing(false);
-          setProcessingAssignmentId("");
-          await loadSubmissions(targetId);
-          showToast(`Evaluation completed. Marks ready for review.`);
         }
       } catch {
         if (pollAttempts >= maxPollAttempts) {
           window.clearInterval(pollTimer);
           setIsProcessing(false);
           setProcessingAssignmentId("");
-          loadSubmissions(targetId);
+          await loadSubmissions(targetId);
+          await loadSimilarity(targetId);
         }
       }
-    }, 1200);
+    }, 1500);
   };
 
   // Trigger Live AI Auto-Grading & Academic Similarity Review directly with one click
@@ -2667,15 +2677,25 @@ function Dashboard({
                   <span className="text-xs font-semibold text-ink truncate">{item.student}</span>
                   <Pill
                     tone={
-                      item.status === "approved"
+                      item.status === "approved" || item.status === "graded" || item.status === "completed"
                         ? "sage"
-                        : item.status === "flagged"
+                        : item.status === "flagged" || item.status === "grading_failed"
                         ? "clay"
+                        : item.status === "processing" || item.status === "needs_review"
+                        ? "amber"
                         : "lav"
                     }
                   >
                     {item.status === "approved"
                       ? "Approved"
+                      : item.status === "graded" || item.status === "completed"
+                      ? "Graded"
+                      : item.status === "grading_failed"
+                      ? "Grading Failed"
+                      : item.status === "processing"
+                      ? "Processing"
+                      : item.status === "needs_review"
+                      ? "Needs Review"
                       : item.status === "flagged"
                       ? "Flagged"
                       : "Pending"}
@@ -4304,9 +4324,9 @@ function SimilarityView({
   // Toast notification callback accepting optional tone and retry handler
   showToast: (msg: string, type?: "success" | "error" | "info" | "loading", retryAction?: () => void) => void;
 }) {
-  const highSim = submissions.filter((s) => s.similarity >= 85);
-  const highAi = submissions.filter((s) => s.aiContent >= 60);
-  const highWeb = submissions.filter((s) => (s.webPlagiarism || 0) >= 20);
+  const highSim = submissions.filter((s) => (s.similarity ?? -1) >= 85);
+  const highAi = submissions.filter((s) => (s.aiContent ?? -1) >= 60);
+  const highWeb = submissions.filter((s) => (s.webPlagiarism ?? -1) >= 20);
 
   return (
     <>
@@ -4357,33 +4377,73 @@ function SimilarityView({
                     <span className="block text-[11px] text-faint">Roll: {sub.roll}</span>
                   </td>
                   <td className="px-3 py-4 font-display text-lg">
-                    <span className={sub.similarity >= 85 ? "text-clay" : "text-muted-ink"}>
-                      {sub.similarity}%
-                    </span>
+                    {sub.similarity !== null && sub.similarity !== undefined ? (
+                      <span className={sub.similarity >= 85 ? "text-clay" : "text-muted-ink"}>
+                        {sub.similarity}%
+                      </span>
+                    ) : (
+                      <span className="text-xs text-muted-ink font-normal">
+                        {sub.status === "processing" || sub.status === "pending" || sub.status === "queued"
+                          ? "Pending"
+                          : "N/A"}
+                      </span>
+                    )}
                   </td>
                   <td className="px-3 py-4">
-                    <Pill tone={sub.aiContent >= 60 ? "amber" : "sage"}>
-                      {sub.aiContent >= 60
-                        ? `${sub.aiContent}% Indicated`
-                        : `${sub.aiContent}% Low`}
-                    </Pill>
+                    {sub.aiContent !== null && sub.aiContent !== undefined ? (
+                      <Pill tone={sub.aiContent >= 60 ? "amber" : "sage"}>
+                        {sub.aiContent >= 60
+                          ? `${sub.aiContent}% Indicated`
+                          : `${sub.aiContent}% Low`}
+                      </Pill>
+                    ) : (
+                      <Pill tone="lav">
+                        {sub.status === "processing" || sub.status === "pending" || sub.status === "queued"
+                          ? "Pending"
+                          : "N/A"}
+                      </Pill>
+                    )}
                   </td>
                   <td className="px-3 py-4">
-                    <Pill tone={(sub.webPlagiarism || 0) >= 20 ? "clay" : "sage"}>
-                      {sub.webPlagiarism || 0}% match
-                    </Pill>
+                    {sub.webPlagiarism !== null && sub.webPlagiarism !== undefined ? (
+                      <Pill tone={sub.webPlagiarism >= 20 ? "clay" : "sage"}>
+                        {sub.webPlagiarism}% match
+                      </Pill>
+                    ) : (
+                      <span className="text-xs text-muted-ink">
+                        {sub.status === "processing" || sub.status === "pending" || sub.status === "queued"
+                          ? "Pending"
+                          : "N/A"}
+                      </span>
+                    )}
                   </td>
                   <td className="px-3 py-4">
                     <Pill
                       tone={
-                        sub.status === "approved"
+                        sub.status === "approved" || sub.status === "graded" || sub.status === "completed"
                           ? "sage"
-                          : sub.status === "flagged"
+                          : sub.status === "flagged" || sub.status === "grading_failed"
                             ? "clay"
-                            : "lav"
+                            : sub.status === "processing" || sub.status === "needs_review" || sub.status === "ready"
+                              ? "amber"
+                              : "lav"
                       }
                     >
-                      {sub.status}
+                      {sub.status === "approved"
+                        ? "Approved"
+                        : sub.status === "graded" || sub.status === "completed"
+                          ? "Graded"
+                          : sub.status === "grading_failed"
+                            ? "Grading Failed"
+                            : sub.status === "processing"
+                              ? "Processing"
+                              : sub.status === "needs_review"
+                                ? "Needs Review"
+                                : sub.status === "flagged"
+                                  ? "Flagged"
+                                  : sub.status === "ready"
+                                    ? "Ready"
+                                    : "Pending"}
                     </Pill>
                   </td>
                   <td className="px-3 py-4 text-right">
@@ -4650,22 +4710,30 @@ function AIGradingView({
                   <td className="px-3 py-4">
                     <Pill
                       tone={
-                        sub.status === "approved"
+                        sub.status === "approved" || sub.status === "graded" || sub.status === "completed"
                           ? "sage"
-                          : sub.status === "flagged"
+                          : sub.status === "flagged" || sub.status === "grading_failed"
                             ? "clay"
-                            : sub.status === "ready"
+                            : sub.status === "processing" || sub.status === "needs_review" || sub.status === "ready"
                               ? "amber"
                               : "lav"
                       }
                     >
                       {sub.status === "approved"
                         ? "Approved"
-                        : sub.status === "flagged"
-                          ? "Flagged"
-                          : sub.status === "ready"
-                            ? "Ready"
-                            : "Pending"}
+                        : sub.status === "graded" || sub.status === "completed"
+                          ? "Graded"
+                          : sub.status === "grading_failed"
+                            ? "Grading Failed"
+                            : sub.status === "processing"
+                              ? "Processing"
+                              : sub.status === "needs_review"
+                                ? "Needs Review"
+                                : sub.status === "flagged"
+                                  ? "Flagged"
+                                  : sub.status === "ready"
+                                    ? "Ready"
+                                    : "Pending"}
                     </Pill>
                   </td>
                   <td className="px-3 py-4 text-right">
@@ -5367,7 +5435,7 @@ function GradebookView({
                         <span className="text-sm font-normal text-muted-ink">—</span>
                       )}
                     </td>
-                    {/* Peer similarity score or em-dash */}
+                    {/* Peer similarity score or N/A */}
                     <td className="px-3 py-3.5">
                       {s.similarity !== null && s.similarity !== undefined ? (
                         <span
@@ -5378,35 +5446,55 @@ function GradebookView({
                           {s.similarity}%
                         </span>
                       ) : (
-                        <span className="text-xs text-muted-ink">—</span>
+                        <span className="text-xs text-muted-ink">N/A</span>
                       )}
                     </td>
-                    {/* AI content likelihood percentage badge or em-dash */}
+                    {/* AI content likelihood percentage badge or N/A */}
                     <td className="px-3 py-3.5">
                       {s.aiContent !== null && s.aiContent !== undefined ? (
                         <Pill tone={s.aiContent >= 60 ? "amber" : "sage"}>{s.aiContent}%</Pill>
                       ) : (
-                        <span className="text-xs text-muted-ink">—</span>
+                        <span className="text-xs text-muted-ink">N/A</span>
                       )}
                     </td>
-                    {/* Web citation overlap badge or em-dash */}
+                    {/* Web citation overlap badge or N/A */}
                     <td className="px-3 py-3.5">
                       {s.webPlagiarism !== null && s.webPlagiarism !== undefined ? (
                         <Pill tone={s.webPlagiarism >= 20 ? "clay" : "sage"}>
                           {s.webPlagiarism}%
                         </Pill>
                       ) : (
-                        <span className="text-xs text-muted-ink">—</span>
+                        <span className="text-xs text-muted-ink">N/A</span>
                       )}
                     </td>
                     {/* Submission review status pill */}
                     <td className="px-3 py-3.5">
                       <Pill
                         tone={
-                          s.status === "approved" ? "sage" : s.status === "flagged" ? "clay" : "lav"
+                          s.status === "approved" || s.status === "graded" || s.status === "completed"
+                            ? "sage"
+                            : s.status === "flagged" || s.status === "grading_failed"
+                              ? "clay"
+                              : s.status === "processing" || s.status === "needs_review" || s.status === "ready"
+                                ? "amber"
+                                : "lav"
                         }
                       >
-                        {s.status}
+                        {s.status === "approved"
+                          ? "Approved"
+                          : s.status === "graded" || s.status === "completed"
+                            ? "Graded"
+                            : s.status === "grading_failed"
+                              ? "Grading Failed"
+                              : s.status === "processing"
+                                ? "Processing"
+                                : s.status === "needs_review"
+                                  ? "Needs Review"
+                                  : s.status === "flagged"
+                                    ? "Flagged"
+                                    : s.status === "ready"
+                                      ? "Ready"
+                                      : "Pending"}
                       </Pill>
                     </td>
                   </tr>

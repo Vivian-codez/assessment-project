@@ -62,12 +62,12 @@ class Submission(Base):
     evaluation_status = Column(String(32), default="unprocessed", index=True)
 
     # Plagiarism / Similarity & AI Indicators
-    # Highest percentage similarity score found with any other peer submission
-    similarity_score = Column(Float, default=0.0)  # Highest similarity % found with any peer
-    # Estimated probability percentage (0 to 100%) that the submission was AI-generated
-    ai_content_probability = Column(Float, default=0.0)  # 0 to 100%
-    # Percentage match score against public web and online academic sources
-    web_plagiarism_score = Column(Float, default=0.0)  # 0 to 100% public web plagiarism
+    # Highest percentage similarity score found with any other peer submission (None until evaluated)
+    similarity_score = Column(Float, nullable=True, default=None)  # Highest similarity % found with any peer
+    # Estimated probability percentage (0 to 100%) that the submission was AI-generated (None until evaluated)
+    ai_content_probability = Column(Float, nullable=True, default=None)  # 0 to 100%
+    # Percentage match score against public web and online academic sources (None until evaluated)
+    web_plagiarism_score = Column(Float, nullable=True, default=None)  # 0 to 100% public web plagiarism
     # JSON array containing web source matches [{'url': ..., 'title': ..., 'match_pct': ...}]
     web_sources = Column(JSON, default=list)  # [{'url': ..., 'title': ..., 'match_pct': ...}]
 

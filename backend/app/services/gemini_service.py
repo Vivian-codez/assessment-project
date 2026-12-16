@@ -13,6 +13,8 @@ Capabilities:
 
 # Import the standard json module for parsing and serialization
 import json
+# Import os module for fallback environment key inspection
+import os
 # Import regular expressions module for JSON extraction
 import re
 # Import type hint helpers for dictionaries, lists, optionals, and generic types
@@ -73,18 +75,32 @@ class GeminiEvaluationService:
         # Initialize dictionary mapping rubric IDs to cached content resource names
         self.cached_rubrics: Dict[str, str] = {}  # rubric_id -> cached_content_name
 
-        # Check if GenAI SDK is installed and an API key is provided
-        if _GOOGLE_GENAI_AVAILABLE and settings.GEMINI_API_KEY:
-            # Begin try block to instantiate client
+        # Resolve and sanitize API key from GEMINI_API_KEY or fallback GOOGLE_API_KEY
+        raw_key = (
+            getattr(settings, "GEMINI_API_KEY", "")
+            or os.getenv("GEMINI_API_KEY", "")
+            or os.getenv("GOOGLE_API_KEY", "")
+            or ""
+        )
+        api_key = str(raw_key).strip().strip('"').strip("'")
+        if api_key and not getattr(settings, "GEMINI_API_KEY", ""):
+            settings.GEMINI_API_KEY = api_key
+
+        if not _GOOGLE_GENAI_AVAILABLE:
+            logger.error("[GEMINI-INIT] google-genai SDK is not installed; AI autograding is disabled.")
+        elif not api_key:
+            logger.warning(
+                "[GEMINI-INIT] Missing GEMINI_API_KEY (and GOOGLE_API_KEY). AI autograding will fail cleanly with grading_failed until configured."
+            )
+        else:
             try:
-                # Create Google GenAI client instance using configured API key
-                self.client = genai.Client(api_key=settings.GEMINI_API_KEY)
-                # Log successful initialization of client with default model
-                logger.info(f"Gemini GenAI Client initialized successfully with default model {settings.GEMINI_MODEL}")
-            # Catch initialization exceptions
+                self.client = genai.Client(api_key=api_key)
+                masked = f"{api_key[:6]}...{api_key[-4:]}" if len(api_key) > 10 else "***"
+                logger.info(
+                    f"[GEMINI-INIT] Gemini GenAI Client initialized (model={settings.GEMINI_MODEL}, key={masked}, len={len(api_key)})."
+                )
             except Exception as e:
-                # Log warning notice if client initialization fails
-                logger.warning(f"Could not initialize GenAI Client: {e}")
+                logger.warning(f"[GEMINI-INIT] Could not initialize GenAI Client: {e}")
 
     @staticmethod
     def _normalize_model_name(model_name: Optional[str]) -> str:

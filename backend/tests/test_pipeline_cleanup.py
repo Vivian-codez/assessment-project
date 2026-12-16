@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,7 +17,7 @@ from app.models.batch_job import BatchJob
 from app.models.course import Course
 from app.models.draft_grade import DraftGrade
 from app.models.instructor import Instructor
-from app.models.rubric import Rubric
+from app.models.rubric import Rubric, RubricCriterion
 from app.models.submission import Submission
 from app.services.gemini_service import gemini_service
 from app.workers.evaluation_tasks import run_evaluation_batch_logic
@@ -250,7 +251,6 @@ def test_evaluation_worker_persists_draft_grade_native_datetimes_and_rubric_max(
         name="35 Mark Worker Rubric",
         total_max_score=35.0,
     )
-    from app.models.rubric import RubricCriterion
 
     crit1 = RubricCriterion(
         id="rc_worker_1",
@@ -478,4 +478,172 @@ def test_gemini_interactions_api_with_search_and_plagiarism_words():
     assert res["web_sources"] == [
         {"url": "https://example.com/fib", "title": "Fibonacci Reference", "snippet": "if n <= 1: return n", "match_pct": None}
     ]
+
+
+def test_full_core_pipeline_store_evaluate_fetch_and_cascade_delete(tmp_path):
+    """Verify full Store -> Evaluate & Plagiarism Check -> Fetch Table -> Cascade & Storage Delete."""
+    client = TestClient(app)
+    db = SessionLocal()
+    headers = _auth_headers(db)
+
+    course_id = "c_e2e_pipe"
+    try:
+        db.query(Course).filter(Course.id == course_id).delete()
+        db.commit()
+        db.add(
+            Course(
+                id=course_id,
+                name="E2E Pipeline Course",
+                code="E2E-404",
+                section="A",
+                instructor_id="inst_pipeline_test",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # 1. Store Rubric + Assignment + Submissions (JSON + Multipart upload)
+    rub_res = client.post(
+        "/api/v1/rubrics",
+        headers=headers,
+        json={
+            "name": "E2E 30pt Rubric",
+            "course_id": course_id,
+            "criteria": [
+                {"name": "Correctness", "description": "Algorithm accuracy", "max_points": 20.0, "weight": 20.0},
+                {"name": "Clarity", "description": "Code readability", "max_points": 10.0, "weight": 10.0},
+            ],
+        },
+    )
+    assert rub_res.status_code == 200, rub_res.text
+    rubric_id = rub_res.json()["id"]
+
+    assign_res = client.post(
+        "/api/v1/assignments",
+        headers=headers,
+        json={
+            "course_id": course_id,
+            "title": "E2E Pipeline Assignment",
+            "description": "Implement binary search",
+            "rubric_id": rubric_id,
+            "reference_assignment_text": "def bsearch(a, x): ...",
+        },
+    )
+    assert assign_res.status_code == 200, assign_res.text
+    assign_id = assign_res.json()["id"]
+    assert assign_res.json()["max_score"] == 30.0
+
+    # Store submission 1 (will succeed evaluation -> graded)
+    sub1_res = client.post(
+        f"/api/v1/assignments/{assign_id}/submissions",
+        headers=headers,
+        json={
+            "student_name": "Alice E2E",
+            "student_roll": "ROLL-01",
+            "extracted_text": "def bsearch(arr, target):\n    lo, hi = 0, len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target: return mid\n        elif arr[mid] < target: lo = mid + 1\n        else: hi = mid - 1\n    return -1\n",
+        },
+    )
+    assert sub1_res.status_code == 200, sub1_res.text
+    sub1_id = sub1_res.json()["id"]
+    assert sub1_res.json()["similarity"] is None
+    assert sub1_res.json()["ai_content"] is None
+    assert sub1_res.json()["web_plagiarism"] is None
+
+    # Store submission 2 (will simulate Gemini failure -> grading_failed, without crashing batch)
+    sub2_res = client.post(
+        f"/api/v1/assignments/{assign_id}/submissions",
+        headers=headers,
+        json={
+            "student_name": "Bob E2E",
+            "student_roll": "ROLL-02",
+            "extracted_text": "def linear_search(arr, target):\n    for idx, val in enumerate(arr):\n        if val == target:\n            return idx\n    return -1\n",
+        },
+    )
+    assert sub2_res.status_code == 200, sub2_res.text
+    sub2_id = sub2_res.json()["id"]
+
+    # Attach a real temporary file path to sub1 to verify physical/storage deletion cascade
+    dummy_file = tmp_path / "alice_e2e.txt"
+    dummy_file.write_text("temp upload artifact")
+    db = SessionLocal()
+    try:
+        s1_obj = db.query(Submission).filter(Submission.id == sub1_id).first()
+        s1_obj.file_path = str(dummy_file)
+        db.commit()
+    finally:
+        db.close()
+
+    # 2. Evaluate & Plagiarism Check (1 succeeds -> graded, 1 fails -> grading_failed cleanly)
+    def fake_phase5(**kwargs):
+        if "bsearch" in kwargs.get("submission_text", ""):
+            return {
+                "success": True,
+                "score": 28.0,
+                "max_score": 30.0,
+                "overall_feedback": "Clean O(log n) binary search.",
+                "requires_manual_review": False,
+                "routing_reasons": [],
+                "ai_plagiarism_percentage": 12.5,
+                "ai_likelihood_rating": "Low",
+                "ai_plagiarised_words": [],
+                "peer_plagiarism_percentage": 4.0,
+                "peer_plagiarised_words": [],
+                "web_plagiarism_percentage": 5.0,
+                "web_sources": [{"url": "https://docs.python.org", "title": "Python Docs", "snippet": "bisect", "match_pct": 5.0}],
+                "criteria_evaluations": [
+                    {"criterion_name": "Correctness", "score": 19.0, "max": 20.0, "justification": "Accurate", "tier_name": "Exemplary", "evidence": ["mid = (lo + hi) // 2"], "confidence": 0.95},
+                    {"criterion_name": "Clarity", "score": 9.0, "max": 10.0, "justification": "Readable", "tier_name": "Proficient", "evidence": ["while lo <= hi"], "confidence": 0.9},
+                ],
+            }
+        return {"success": False, "score": None, "error": "Simulated Gemini error"}
+
+    with (
+        patch("app.workers.evaluation_tasks.gemini_service.evaluate_with_phase5_prompt", side_effect=fake_phase5),
+        patch("app.workers.evaluation_tasks.vector_service.ensure_collection", return_value=None),
+    ):
+        batch_res = run_evaluation_batch_logic(
+            job_id="job_e2e_pipe",
+            assignment_id=assign_id,
+        )
+
+    assert batch_res["status"] == "SUCCESS"
+
+    # 3. Fetch Table via GET /api/v1/assignments/{assignment_id}/submissions
+    table_res = client.get(f"/api/v1/assignments/{assign_id}/submissions", headers=headers)
+    assert table_res.status_code == 200, table_res.text
+    rows = {r["id"]: r for r in table_res.json()}
+    assert len(rows) == 2
+
+    assert rows[sub1_id]["status"] == "graded"
+    assert rows[sub1_id]["score"] == 28.0
+    assert rows[sub1_id]["max_score"] == 30.0
+    assert rows[sub1_id]["ai_content"] == 12.5
+    assert rows[sub1_id]["web_plagiarism"] == 5.0
+    assert rows[sub1_id]["feedback"] == "Clean O(log n) binary search."
+
+    assert rows[sub2_id]["status"] == "grading_failed"
+    assert rows[sub2_id]["score"] is None
+    assert rows[sub2_id]["ai_content"] is None
+
+    # 4. Clean Delete (Permanent delete cascades Assignment -> Submissions -> DraftGrades + Storage file)
+    with patch("app.services.supabase_service.supabase_service.delete_file_from_storage", wraps=lambda p: os.path.isfile(p) and (os.remove(p) or True)) as del_mock:
+        perm_res = client.delete(f"/api/v1/trash/permanent/Assignment/{assign_id}", headers=headers)
+        assert perm_res.status_code == 200, perm_res.text
+        assert del_mock.called
+
+    assert not dummy_file.exists()
+
+    db = SessionLocal()
+    try:
+        assert db.query(Assignment).filter(Assignment.id == assign_id).first() is None
+        assert db.query(Submission).filter(Submission.assignment_id == assign_id).count() == 0
+        assert db.query(DraftGrade).filter(DraftGrade.submission_id.in_([sub1_id, sub2_id])).count() == 0
+        db.query(BatchJob).filter(BatchJob.id == "job_e2e_pipe").delete()
+        db.query(RubricCriterion).filter(RubricCriterion.rubric_id == rubric_id).delete()
+        db.query(Rubric).filter(Rubric.id == rubric_id).delete()
+        db.query(Course).filter(Course.id == course_id).delete()
+        db.commit()
+    finally:
+        db.close()
 

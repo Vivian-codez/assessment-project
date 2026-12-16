@@ -389,8 +389,8 @@ export interface SubmissionDetail extends SubmissionItem {
 export interface BatchJobResponse {
   // Specify job_id property (string)
   job_id: string;
-  // Specify status property ("queued" | "processing" | "completed" | "failed")
-  status: "queued" | "processing" | "completed" | "failed";
+  // Specify status property ("queued" | "processing" | "completed" | "failed" | "PENDING" | "PROCESSING" | "SUCCESS" | "FAILURE")
+  status: "queued" | "processing" | "completed" | "failed" | "PENDING" | "PROCESSING" | "SUCCESS" | "FAILURE";
   // Specify progress_pct property (number)
   progress_pct: number;
   // Specify total_items property (number)

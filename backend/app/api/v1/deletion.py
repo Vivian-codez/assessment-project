@@ -72,14 +72,27 @@ def purge_entity_permanent(db: Session, entity_type: str, entity_id: str, reason
     if not entity:
         return False
 
-    # Filesystem cleanup: If entity is a Submission with an uploaded file, delete file from disk
-    if norm_type == "Submission" and hasattr(entity, "file_path") and entity.file_path:
-        try:
-            if os.path.exists(entity.file_path):
-                os.remove(entity.file_path)
-                logger.info(f"[PERMANENT-PURGE] Deleted physical file: {entity.file_path}")
-        except Exception as exc:
-            logger.warning(f"[PERMANENT-PURGE] Failed to delete file {entity.file_path}: {exc}")
+    # Filesystem + Supabase Storage cleanup across direct submission or cascaded assignment/course children
+    from app.services.supabase_service import supabase_service
+
+    if norm_type == "Submission":
+        for attr in ("file_path", "file_url"):
+            val = getattr(entity, attr, None)
+            if val:
+                supabase_service.delete_file_from_storage(val)
+    elif norm_type in ("Assignment", "Course"):
+        assign_ids = (
+            [entity.id]
+            if norm_type == "Assignment"
+            else [a.id for a in db.query(Assignment).filter(Assignment.course_id == entity.id).all()]
+        )
+        if assign_ids:
+            child_subs = db.query(Submission).filter(Submission.assignment_id.in_(assign_ids)).all()
+            for child_sub in child_subs:
+                for attr in ("file_path", "file_url"):
+                    val = getattr(child_sub, attr, None)
+                    if val:
+                        supabase_service.delete_file_from_storage(val)
 
     # Redis cache cleanup: Purge progress streams and analytics caches
     redis_client = get_redis_client()

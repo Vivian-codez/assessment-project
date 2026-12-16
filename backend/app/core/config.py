@@ -262,14 +262,21 @@ class Settings(BaseSettings):
     QDRANT_COLLECTION_NAME: str = "verism_submissions"
 
     # Google GenAI (Gemini 4 Hydrogen / 3.5 Flash)
-    # API key for Google Gemini GenAI services
-    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
+    # API key for Google Gemini GenAI services (supports fallback to GOOGLE_API_KEY)
+    GEMINI_API_KEY: str = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip().strip('"').strip("'")
     # Default LLM model identifier for grading and feedback evaluation
     GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "models/gemini-4-hydrogen")
     # Strong LLM model identifier for low-confidence re-evaluations
     GEMINI_MODEL_STRONG: str = os.getenv("GEMINI_MODEL_STRONG", "models/gemini-4-hydrogen")
     # Default text embedding model identifier for vector indexing
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
+
+    @field_validator("GEMINI_API_KEY", mode="before")
+    @classmethod
+    def clean_gemini_api_key(cls, v: Optional[str]) -> str:
+        """Strip whitespace/quotes from GEMINI_API_KEY and fall back to GOOGLE_API_KEY."""
+        raw = v or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
+        return str(raw).strip().strip('"').strip("'")
 
     # Search and Web Integrity Providers (Optional)
     SERPER_API_KEY: Optional[str] = None

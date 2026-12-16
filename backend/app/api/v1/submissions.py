@@ -1503,6 +1503,12 @@ def delete_single_submission(
             )
 
     try:
+        # Clean up uploaded file artifacts from local disk and Supabase Storage
+        for attr in ("file_path", "file_url"):
+            val = getattr(sub, attr, None)
+            if val:
+                supabase_service.delete_file_from_storage(val)
+
         # Cascade clean up similarity matches referencing this submission
         db.query(SimilarityMatch).filter(
             (SimilarityMatch.submission_a_id == submission_id) |
@@ -1553,12 +1559,16 @@ def clear_assignment_submissions(
         # Clean up all similarity matches for this assignment
         db.query(SimilarityMatch).filter(SimilarityMatch.assignment_id == assignment_id).delete(synchronize_session=False)
 
-        # Clean up draft grades for these submissions
+        # Clean up draft grades and storage files for these submissions
         sub_ids = [s.id for s in subs]
         if sub_ids:
             db.query(DraftGrade).filter(DraftGrade.submission_id.in_(sub_ids)).delete(synchronize_session=False)
 
         for s in subs:
+            for attr in ("file_path", "file_url"):
+                val = getattr(s, attr, None)
+                if val:
+                    supabase_service.delete_file_from_storage(val)
             db.delete(s)
         db.commit()
     except Exception as db_err:
