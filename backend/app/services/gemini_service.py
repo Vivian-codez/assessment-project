@@ -11,12 +11,13 @@ Capabilities:
 - Graceful offline fallback simulation when API key is not configured or rate limits are reached
 """
 
-# Import the standard json module for parsing and serialization
+# Import standard library utilities
+import asyncio
 import json
-# Import os module for fallback environment key inspection
 import os
-# Import regular expressions module for JSON extraction
+import random
 import re
+import time
 # Import type hint helpers for dictionaries, lists, optionals, and generic types
 from typing import Dict, List, Optional, Any, Tuple
 # Import application configuration settings
@@ -105,10 +106,56 @@ class GeminiEvaluationService:
     @staticmethod
     def _normalize_model_name(model_name: Optional[str]) -> str:
         """Ensure model identifier uses canonical 'models/...' format for Interactions API."""
-        raw = (model_name or getattr(settings, "GEMINI_MODEL", "") or "models/gemini-4-hydrogen").strip()
+        raw = (model_name or getattr(settings, "GEMINI_MODEL", "") or "models/gemini-3.5-flash-lite").strip()
         if raw.startswith("models/"):
             return raw
         return f"models/{raw}"
+
+    @staticmethod
+    def _is_transient_gemini_error(exc: Exception) -> bool:
+        """Return True if exception represents a transient HTTP 429 rate-limit or 503 availability error."""
+        status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        if status_code in (429, 503):
+            return True
+        msg = str(exc).lower()
+        markers = (
+            "429",
+            "503",
+            "too_many_requests",
+            "too many requests",
+            "rate limit",
+            "rate_limit",
+            "resource_exhausted",
+            "quota exceeded",
+            "service unavailable",
+            "unavailable",
+        )
+        return any(m in msg for m in markers)
+
+    @staticmethod
+    def _is_quota_429_error(exc: Exception) -> bool:
+        """Return True specifically for HTTP 429 quota/rate-limit errors."""
+        status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        if status_code == 429:
+            return True
+        msg = str(exc).lower()
+        return any(m in msg for m in ("429", "too_many_requests", "too many requests", "quota exceeded", "resource_exhausted"))
+
+    @staticmethod
+    def _sanitize_gemini_error(exc: Optional[Exception]) -> str:
+        """Convert raw SDK exceptions into clean, safe user-facing messages without leaking traces or secrets."""
+        if exc is None:
+            return "Gemini AI evaluation did not return a valid response."
+        if GeminiEvaluationService._is_quota_429_error(exc):
+            return "AI grading service is temporarily rate-limited (HTTP 429). Please retry shortly."
+        msg = str(exc).lower()
+        if "503" in msg or "unavailable" in msg:
+            return "AI grading service is temporarily unavailable (HTTP 503). Please retry shortly."
+        if "getaddrinfo" in msg or "timeout" in msg or "timed out" in msg:
+            return "AI grading service network timeout. Please retry shortly."
+        if "json" in msg or "validation" in msg:
+            return "AI model returned an unreadable structured response."
+        return "AI evaluation failed due to a temporary model error."
 
     @staticmethod
     def _clean_json_text(raw_text: str) -> str:
@@ -167,12 +214,12 @@ class GeminiEvaluationService:
         prompt: str,
         system_instruction: str,
         response_schema: Any = None,
-        use_search: bool = False,
+        use_search: Optional[bool] = None,
         temperature: float = 0.0,
         pdf_bytes: Optional[bytes] = None,
         timeout_ms: int = 45000,
     ) -> Tuple[str, List[Dict[str, Any]], bool]:
-        """Execute Gemini via Interactions API (models/gemini-4-hydrogen) with fallback to generate_content.
+        """Execute Gemini via Interactions API (models/gemini-3.5-flash-lite) with 429/503 backoff and search=False default.
 
         Returns:
             Tuple of (raw_response_text, grounding_web_sources, search_executed).
@@ -181,16 +228,25 @@ class GeminiEvaluationService:
             raise RuntimeError("Gemini client or API key not configured")
 
         primary_model = self._normalize_model_name(settings.GEMINI_MODEL)
+        thinking_level = getattr(settings, "GEMINI_THINKING_LEVEL", "medium") or "medium"
+        search_enabled = (
+            bool(getattr(settings, "ENABLE_WEB_SEARCH_GROUNDING", False))
+            if use_search is None
+            else bool(use_search)
+        )
+        max_retries = 4
+        backoff_schedule = [3.0, 6.0, 12.0, 24.0]
         last_err: Optional[Exception] = None
 
         # 1. Preferred Path: Google GenAI Interactions API for text prompts
         if not pdf_bytes and hasattr(self.client, "interactions") and hasattr(self.client.interactions, "create"):
             gen_cfg: Dict[str, Any] = {
                 "max_output_tokens": 65536,
-                "thinking_level": "high",
+                "thinking_level": thinking_level,
             }
-            tool_attempts = ([[{"type": "google_search"}], None] if use_search else [None])
-            for tools_arg in tool_attempts:
+            active_search = search_enabled
+            retry_idx = 0
+            while True:
                 try:
                     kwargs: Dict[str, Any] = {
                         "model": primary_model,
@@ -198,17 +254,35 @@ class GeminiEvaluationService:
                         "system_instruction": system_instruction,
                         "generation_config": gen_cfg,
                     }
-                    if tools_arg is not None:
-                        kwargs["tools"] = tools_arg
+                    if active_search:
+                        kwargs["tools"] = [{"type": "google_search"}]
                     interaction = self.client.interactions.create(**kwargs)
                     text_out, search_sources = self._extract_interaction_output(interaction)
                     if text_out:
-                        return text_out, search_sources, bool(tools_arg is not None)
+                        return text_out, search_sources, active_search
+                    raise RuntimeError("Empty Interactions API response text")
                 except Exception as inter_err:
                     last_err = inter_err
+                    # Immediate fallback from opt-in search=True 429 quota error -> search=False without consuming retry slot
+                    if active_search and self._is_quota_429_error(inter_err):
+                        logger.warning(
+                            f"[GEMINI-SEARCH-FALLBACK] Search grounding hit HTTP 429 quota on {primary_model}; retrying with search=False."
+                        )
+                        active_search = False
+                        continue
+                    if self._is_transient_gemini_error(inter_err) and retry_idx < max_retries:
+                        wait_s = backoff_schedule[retry_idx] + random.uniform(0.0, 1.0)
+                        retry_idx += 1
+                        logger.warning(
+                            f"[GEMINI-RETRY] Interactions API transient error (attempt {retry_idx}/{max_retries}, model={primary_model}): "
+                            f"{self._sanitize_gemini_error(inter_err)}. Backing off {wait_s:.2f}s..."
+                        )
+                        time.sleep(wait_s)
+                        continue
                     logger.warning(
-                        f"Gemini Interactions API call failed (model={primary_model}, search={bool(tools_arg)}): {inter_err}"
+                        f"Gemini Interactions API call failed (model={primary_model}, search={active_search}): {inter_err}"
                     )
+                    break
 
         # 2. Fallback / Multimodal Path: standard models.generate_content
         if hasattr(self.client, "models") and hasattr(self.client.models, "generate_content"):
@@ -221,28 +295,39 @@ class GeminiEvaluationService:
                 candidate_models.append("models/gemini-3.5-flash-lite")
 
             for candidate in candidate_models:
-                try:
-                    cfg_kwargs: Dict[str, Any] = {
-                        "system_instruction": system_instruction,
-                        "response_mime_type": "application/json",
-                        "temperature": temperature,
-                        "http_options": types.HttpOptions(timeout=timeout_ms),
-                    }
-                    if response_schema is not None:
-                        cfg_kwargs["response_schema"] = response_schema
-                    config = types.GenerateContentConfig(**cfg_kwargs)
-                    resp = self.client.models.generate_content(
-                        model=candidate,
-                        contents=contents,
-                        config=config,
-                    )
-                    if resp and getattr(resp, "text", None):
-                        return resp.text, [], False
-                except Exception as gen_err:
-                    last_err = gen_err
-                    logger.warning(f"Gemini generate_content failed (model={candidate}): {gen_err}")
+                for attempt in range(max_retries + 1):
+                    try:
+                        cfg_kwargs: Dict[str, Any] = {
+                            "system_instruction": system_instruction,
+                            "response_mime_type": "application/json",
+                            "temperature": temperature,
+                            "http_options": types.HttpOptions(timeout=timeout_ms),
+                        }
+                        if response_schema is not None:
+                            cfg_kwargs["response_schema"] = response_schema
+                        config = types.GenerateContentConfig(**cfg_kwargs)
+                        resp = self.client.models.generate_content(
+                            model=candidate,
+                            contents=contents,
+                            config=config,
+                        )
+                        if resp and getattr(resp, "text", None):
+                            return resp.text, [], False
+                        raise RuntimeError("Empty generate_content response")
+                    except Exception as gen_err:
+                        last_err = gen_err
+                        if self._is_transient_gemini_error(gen_err) and attempt < max_retries:
+                            wait_s = backoff_schedule[attempt] + random.uniform(0.0, 1.0)
+                            logger.warning(
+                                f"[GEMINI-RETRY] generate_content transient error (attempt {attempt + 1}/{max_retries}, model={candidate}): "
+                                f"{self._sanitize_gemini_error(gen_err)}. Backing off {wait_s:.2f}s..."
+                            )
+                            time.sleep(wait_s)
+                            continue
+                        logger.warning(f"Gemini generate_content failed (model={candidate}): {gen_err}")
+                        break
 
-        raise RuntimeError(str(last_err or "Gemini API returned empty response"))
+        raise RuntimeError(self._sanitize_gemini_error(last_err))
 
     # Method to create or reuse a cached rubric context in Gemini
     def create_rubric_context_cache(self, rubric_id: str, rubric_text: str) -> Optional[str]:
@@ -406,7 +491,7 @@ class GeminiEvaluationService:
                     prompt=prompt,
                     system_instruction=sys_inst,
                     response_schema=EvaluationResult,
-                    use_search=True,
+                    use_search=bool(getattr(settings, "ENABLE_WEB_SEARCH_GROUNDING", False)),
                     temperature=0.2,
                     timeout_ms=15000,
                 )
@@ -581,7 +666,7 @@ class GeminiEvaluationService:
             raw_text, search_sources, _ = self._call_gemini_text(
                 prompt=prompt,
                 system_instruction=system_instruction,
-                use_search=True,
+                use_search=bool(getattr(settings, "ENABLE_WEB_SEARCH_GROUNDING", False)),
                 temperature=0.2,
                 pdf_bytes=pdf_bytes,
                 timeout_ms=30000,
@@ -922,7 +1007,7 @@ class GeminiEvaluationService:
                         prompt=user_prompt,
                         system_instruction=phase5_system_instruction,
                         response_schema=Phase5AutogradingOutput,
-                        use_search=True,
+                        use_search=bool(getattr(settings, "ENABLE_WEB_SEARCH_GROUNDING", False)),
                         temperature=0.0,
                         timeout_ms=45000,
                     )
@@ -951,16 +1036,17 @@ class GeminiEvaluationService:
 
         # If live generation failed or offline, DO NOT substitute a default score
         if not raw_output:
-            logger.error(f"Phase 5 Gemini autograding failed after retry: {last_error}")
+            safe_err = self._sanitize_gemini_error(last_error)
+            logger.error(f"Phase 5 Gemini autograding failed after retries: {last_error}")
             return {
                 "success": False,
                 "score": None,
                 "max_score": float(max_score),
-                "error": str(last_error or "Gemini API unavailable or invalid JSON response"),
-                "overall_feedback": f"Gemini autograding failed: {last_error or 'Invalid model response'}",
+                "error": safe_err,
+                "overall_feedback": safe_err,
                 "criteria_evaluations": [],
                 "requires_manual_review": True,
-                "routing_reasons": [f"Gemini evaluation failed: {last_error}"],
+                "routing_reasons": [safe_err],
             }
 
         # 4. Strict Pure-Python Arithmetic Post-Processing

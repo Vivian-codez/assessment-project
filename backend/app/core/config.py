@@ -261,13 +261,19 @@ class Settings(BaseSettings):
     # Target vector collection name storing document embeddings
     QDRANT_COLLECTION_NAME: str = "verism_submissions"
 
-    # Google GenAI (Gemini 4 Hydrogen / 3.5 Flash)
+    # Google GenAI (Gemini 3.5 Flash-Lite / Interactions API)
     # API key for Google Gemini GenAI services (supports fallback to GOOGLE_API_KEY)
     GEMINI_API_KEY: str = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip().strip('"').strip("'")
     # Default LLM model identifier for grading and feedback evaluation
-    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "models/gemini-4-hydrogen")
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "models/gemini-3.5-flash-lite")
     # Strong LLM model identifier for low-confidence re-evaluations
-    GEMINI_MODEL_STRONG: str = os.getenv("GEMINI_MODEL_STRONG", "models/gemini-4-hydrogen")
+    GEMINI_MODEL_STRONG: str = os.getenv("GEMINI_MODEL_STRONG", "models/gemini-3.5-flash-lite")
+    # Interactions API thinking level ('low', 'medium', 'high')
+    GEMINI_THINKING_LEVEL: str = os.getenv("GEMINI_THINKING_LEVEL", "medium")
+    # Opt-in Google Search grounding flag (disabled by default for Free Tier 429 avoidance)
+    ENABLE_WEB_SEARCH_GROUNDING: bool = os.getenv("ENABLE_WEB_SEARCH_GROUNDING", "false").strip().lower() in ("true", "1", "yes")
+    # Delay in seconds between sequential batch requests to stay within Free Tier RPM limits
+    GEMINI_REQUEST_DELAY_SECONDS: float = float(os.getenv("GEMINI_REQUEST_DELAY_SECONDS", "3.0"))
     # Default text embedding model identifier for vector indexing
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
 

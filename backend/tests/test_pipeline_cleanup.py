@@ -466,8 +466,8 @@ def test_gemini_interactions_api_with_search_and_plagiarism_words():
 
     assert len(calls) == 1
     assert calls[0]["model"].startswith("models/")
-    assert calls[0]["tools"] == [{"type": "google_search"}]
-    assert calls[0]["generation_config"] == {"max_output_tokens": 65536, "thinking_level": "high"}
+    assert "tools" not in calls[0]  # search=False by default unless ENABLE_WEB_SEARCH_GROUNDING=true
+    assert calls[0]["generation_config"] == {"max_output_tokens": 65536, "thinking_level": "medium"}
     assert res["score"] == 20.0
     assert res["max_score"] == 20.0
     assert res["ai_plagiarism_percentage"] == 42.5
@@ -478,6 +478,139 @@ def test_gemini_interactions_api_with_search_and_plagiarism_words():
     assert res["web_sources"] == [
         {"url": "https://example.com/fib", "title": "Fibonacci Reference", "snippet": "if n <= 1: return n", "match_pct": None}
     ]
+
+
+def test_gemini_opt_in_search_fallback_and_429_503_exponential_backoff():
+    """Verify opt-in search 429 falls back to search=False and transient 429/503 retries 3s, 6s, 12s, 24s."""
+    from app.core.config import settings
+
+    calls = []
+    sleeps = []
+
+    class FakeSearchAndRetryInteractions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            if kwargs.get("tools"):
+                raise RuntimeError("Error code: 429 - too_many_requests quota exceeded")
+            if len(calls) == 2:
+                raise RuntimeError("Error code: 503 - Service Unavailable")
+            if len(calls) == 3:
+                raise RuntimeError("Error code: 429 - RESOURCE_EXHAUSTED")
+            return SimpleNamespace(
+                output_text='{"readable": true, "prompt_injection_detected": false, "criteria": [{"criterion_id": "c1", "tier_id": "c1_t1", "justification": "ok", "evidence": ["x"], "confidence": 0.9}], "overall_feedback": "Good"}',
+                steps=[],
+            )
+
+    fake_client = SimpleNamespace(interactions=FakeSearchAndRetryInteractions())
+    rubric = [
+        {
+            "id": "c1",
+            "name": "Correctness",
+            "max_points": 10.0,
+            "weight": 10.0,
+            "levels": [{"id": "c1_t1", "level_name": "Exemplary", "points": 10.0}],
+        }
+    ]
+
+    with (
+        patch.object(settings, "ENABLE_WEB_SEARCH_GROUNDING", True),
+        patch.object(gemini_service, "client", fake_client),
+        patch("app.services.gemini_service.time.sleep", side_effect=lambda s: sleeps.append(s)),
+    ):
+        res = gemini_service.evaluate_with_phase5_prompt(
+            submission_text="def ok():\n    return 42\n" * 4,
+            rubric_criteria=rubric,
+            max_score=10.0,
+        )
+
+    assert res["score"] == 10.0
+    assert calls[0].get("tools") == [{"type": "google_search"}]
+    assert all("tools" not in c for c in calls[1:])
+    # Attempt 0 -> backoff ~3.x, Attempt 1 -> backoff ~6.x
+    assert len(sleeps) == 2
+    assert 3.0 <= sleeps[0] <= 4.0
+    assert 6.0 <= sleeps[1] <= 7.0
+
+
+def test_folder_batch_pacing_and_429_retry_persistence(tmp_path):
+    """Verify folder batch worker enforces sequential Semaphore(1), delay, immediate commit, and 429 retry."""
+    import asyncio
+    from app.api.v1.folders import process_folder_evaluations
+    from app.core.config import settings
+    from app.models.assignment_folder import AssignmentFolder, FolderSubmission, EvaluationResult
+    from app.models.user import User
+    from app.services.tenant_gemini_service import tenant_gemini_evaluator
+
+    db = SessionLocal()
+    uid = "user_pace_test"
+    fid = "folder_pace_test"
+    s1_id = "fsub_pace_1"
+    s2_id = "fsub_pace_2"
+
+    try:
+        db.query(EvaluationResult).filter(EvaluationResult.submission_id.in_([s1_id, s2_id])).delete()
+        db.query(FolderSubmission).filter(FolderSubmission.id.in_([s1_id, s2_id])).delete()
+        db.query(AssignmentFolder).filter(AssignmentFolder.id == fid).delete()
+        db.query(User).filter(User.id == uid).delete()
+        db.commit()
+
+        db.add(User(id=uid, email="pace@verism.ai", name="Pace Teacher", hashed_password="x"))
+        db.flush()
+        db.add(AssignmentFolder(id=fid, user_id=uid, title="Pace Folder", rubric_text="Accuracy: 100%", status="processing"))
+        db.flush()
+        db.add(FolderSubmission(id=s1_id, folder_id=fid, student_identifier="S1", extracted_text="code one" * 10, evaluation_status="processing"))
+        db.add(FolderSubmission(id=s2_id, folder_id=fid, student_identifier="S2", extracted_text="code two" * 10, evaluation_status="processing"))
+        db.commit()
+    finally:
+        db.close()
+
+    call_log = []
+    sleep_log = []
+
+    class FakeTenantInteractions:
+        def create(self, **kwargs):
+            call_log.append(kwargs)
+            if len(call_log) == 1:
+                raise RuntimeError("HTTP 429 rate limit")
+            return SimpleNamespace(
+                output_text='{"score": 88.0, "criteria_breakdown": {"Accuracy": {"score": 88.0}}, "feedback": "Well done.", "improvement_areas": []}',
+                usage=SimpleNamespace(total_tokens=120),
+            )
+
+    fake_client = SimpleNamespace(interactions=FakeTenantInteractions())
+
+    async def fake_sleep(secs):
+        sleep_log.append(secs)
+
+    with (
+        patch.object(settings, "GEMINI_REQUEST_DELAY_SECONDS", 3.0),
+        patch.object(tenant_gemini_evaluator, "client", fake_client),
+        patch("app.api.v1.folders.asyncio.sleep", side_effect=fake_sleep),
+        patch("app.services.tenant_gemini_service.asyncio.sleep", side_effect=fake_sleep),
+    ):
+        asyncio.run(process_folder_evaluations(fid, uid, "Accuracy: 100%", [s1_id, s2_id]))
+
+    assert len(call_log) == 3  # S1 (429 retry + success) + S2 (success)
+    assert all("tools" not in c for c in call_log)
+    # Must contain 1 retry backoff (~3.x) and 1 inter-submission delay (3.0)
+    assert any(s == 3.0 for s in sleep_log)
+    assert any(3.0 <= s <= 4.0 for s in sleep_log)
+
+    db = SessionLocal()
+    try:
+        sub1 = db.query(FolderSubmission).filter(FolderSubmission.id == s1_id).first()
+        sub2 = db.query(FolderSubmission).filter(FolderSubmission.id == s2_id).first()
+        assert sub1.evaluation_status == "completed"
+        assert sub2.evaluation_status == "completed"
+        assert db.query(EvaluationResult).filter(EvaluationResult.submission_id == s1_id).first().score == 88.0
+        assert db.query(EvaluationResult).filter(EvaluationResult.submission_id == s2_id).first().score == 88.0
+    finally:
+        db.query(EvaluationResult).filter(EvaluationResult.submission_id.in_([s1_id, s2_id])).delete()
+        db.query(FolderSubmission).filter(FolderSubmission.id.in_([s1_id, s2_id])).delete()
+        db.query(AssignmentFolder).filter(AssignmentFolder.id == fid).delete()
+        db.query(User).filter(User.id == uid).delete()
+        db.commit()
+        db.close()
 
 
 def test_full_core_pipeline_store_evaluate_fetch_and_cascade_delete(tmp_path):

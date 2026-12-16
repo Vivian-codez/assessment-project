@@ -795,6 +795,11 @@ def run_evaluation_batch_logic(
                 ]
                 peer_corpus_text = "\n---\n".join(peer_corpus_items[:6]) if peer_corpus_items else None
 
+                # Enforce Free Tier RPM pacing between sequential submissions
+                req_delay = max(0.0, float(getattr(settings, "GEMINI_REQUEST_DELAY_SECONDS", 3.0)))
+                if idx > 0 and req_delay > 0:
+                    time.sleep(req_delay)
+
                 eval_dict = gemini_service.evaluate_with_phase5_prompt(
                     submission_text=extracted_text,
                     rubric_criteria=rubric_criteria_list,
@@ -916,6 +921,7 @@ def run_evaluation_batch_logic(
                 evaluated_count += 1
             except Exception as sub_err:
                 logger.error(f"[EVAL] Unexpected error grading submission {sub.id}: {sub_err}", exc_info=True)
+                safe_msg = gemini_service._sanitize_gemini_error(sub_err)
                 try:
                     db.rollback()
                     sub.status = "grading_failed"
@@ -930,9 +936,9 @@ def run_evaluation_batch_logic(
                             "peer_to_peer_score": sub.similarity_score,
                             "public_source_score": None,
                             "ai_probability": None,
-                            "routing_reasons": [f"Grading error: {sub_err}"],
+                            "routing_reasons": [safe_msg],
                         },
-                        feedback=f"Grading failed: {sub_err}",
+                        feedback=safe_msg,
                         status_val="grading_failed",
                     )
                 except Exception as save_err:

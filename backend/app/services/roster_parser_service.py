@@ -272,7 +272,7 @@ class RosterParserService:
             )
             image_part = types.Part.from_bytes(data=content, mime_type=mime)
             response = self.client.models.generate_content(
-                model=getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash"),
+                model=getattr(settings, "GEMINI_MODEL", "models/gemini-3.5-flash-lite"),
                 contents=[image_part, prompt],
             )
             return self._parse_json_records(response.text)
@@ -293,7 +293,7 @@ class RosterParserService:
                 f"Text:\n{text[:12000]}"
             )
             response = self.client.models.generate_content(
-                model=getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash"),
+                model=getattr(settings, "GEMINI_MODEL", "models/gemini-3.5-flash-lite"),
                 contents=[prompt],
             )
             return self._parse_json_records(response.text)

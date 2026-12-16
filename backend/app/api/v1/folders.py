@@ -4,12 +4,14 @@ Provides user-scoped folder management, submission intake, monthly quota trackin
 and async Gemini evaluation pipeline endpoints with strict tenant isolation.
 """
 
+import asyncio
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db, SessionLocal
 from app.core.logging import logger
 from app.models.user import User
@@ -51,56 +53,67 @@ async def process_folder_evaluations(
     rubric_text: str,
     submission_ids: List[str],
 ):
-    """Background async worker grading submissions and persisting results to PostgreSQL."""
+    """Background async worker grading submissions sequentially with RPM pacing and persisting results immediately."""
     db = SessionLocal()
     total_tokens = 0
+    sem = asyncio.Semaphore(1)
+    request_delay = max(0.0, float(getattr(settings, "GEMINI_REQUEST_DELAY_SECONDS", 3.0)))
+
     try:
-        logger.info(f"[BG-EVAL-START] Starting evaluation for folder {folder_id} ({len(submission_ids)} submissions)")
-        for sub_id in submission_ids:
-            sub = db.query(Submission).filter(Submission.id == sub_id).first()
-            if not sub:
-                continue
+        logger.info(
+            f"[BG-EVAL-START] Starting sequential evaluation for folder {folder_id} "
+            f"({len(submission_ids)} submissions, delay={request_delay}s)"
+        )
+        for idx, sub_id in enumerate(submission_ids):
+            async with sem:
+                if idx > 0 and request_delay > 0:
+                    await asyncio.sleep(request_delay)
 
-            try:
-                # Execute async evaluation via Gemini (isolated per submission)
-                result, tokens = await tenant_gemini_evaluator.evaluate_submission(
-                    rubric_text=rubric_text,
-                    extracted_text=sub.extracted_text or sub.content or "",
-                    student_identifier=sub.student_identifier,
-                )
-                total_tokens += tokens
+                sub = db.query(Submission).filter(Submission.id == sub_id).first()
+                if not sub:
+                    continue
 
-                # Upsert EvaluationResult record
-                eval_record = db.query(EvaluationResult).filter(EvaluationResult.submission_id == sub.id).first()
-                if not eval_record:
-                    eval_record = EvaluationResult(
-                        id=str(uuid.uuid4()),
-                        submission_id=sub.id,
-                        score=result.score,
-                        feedback_json={
+                try:
+                    # Execute async evaluation via Gemini (isolated & retried per submission)
+                    result, tokens = await tenant_gemini_evaluator.evaluate_submission(
+                        rubric_text=rubric_text,
+                        extracted_text=sub.extracted_text or sub.content or "",
+                        student_identifier=sub.student_identifier,
+                    )
+                    total_tokens += tokens
+
+                    # Persist EvaluationResult and mark completed immediately after call succeeds
+                    eval_record = db.query(EvaluationResult).filter(EvaluationResult.submission_id == sub.id).first()
+                    if not eval_record:
+                        eval_record = EvaluationResult(
+                            id=str(uuid.uuid4()),
+                            submission_id=sub.id,
+                            score=result.score,
+                            feedback_json={
+                                "feedback": result.feedback,
+                                "criteria_breakdown": result.criteria_breakdown,
+                                "improvement_areas": result.improvement_areas,
+                            },
+                            evaluated_at=datetime.now(timezone.utc),
+                        )
+                        db.add(eval_record)
+                    else:
+                        eval_record.score = result.score
+                        eval_record.feedback_json = {
                             "feedback": result.feedback,
                             "criteria_breakdown": result.criteria_breakdown,
                             "improvement_areas": result.improvement_areas,
-                        },
-                        evaluated_at=datetime.now(timezone.utc),
-                    )
-                    db.add(eval_record)
-                else:
-                    eval_record.score = result.score
-                    eval_record.feedback_json = {
-                        "feedback": result.feedback,
-                        "criteria_breakdown": result.criteria_breakdown,
-                        "improvement_areas": result.improvement_areas,
-                    }
-                    eval_record.evaluated_at = datetime.now(timezone.utc)
+                        }
+                        eval_record.evaluated_at = datetime.now(timezone.utc)
 
-                sub.evaluation_status = "completed"
-                db.commit()
+                    sub.evaluation_status = "completed"
+                    db.commit()
 
-            except Exception as item_err:
-                logger.error(f"[BG-EVAL-ITEM-ERR] Failed evaluating submission {sub_id}: {item_err}")
-                sub.evaluation_status = "deferred"
-                db.commit()
+                except Exception as item_err:
+                    logger.error(f"[BG-EVAL-ITEM-ERR] Failed evaluating submission {sub_id}: {type(item_err).__name__}")
+                    db.rollback()
+                    sub.evaluation_status = "deferred"
+                    db.commit()
 
         # Mark parent folder completed
         folder = db.query(AssignmentFolder).filter(AssignmentFolder.id == folder_id).first()
