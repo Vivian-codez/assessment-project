@@ -837,6 +837,89 @@ class GeminiEvaluationService:
         )
 
     # Method executing Phase 5 autograding prompt with temperature 0 and pure Python arithmetic
+    @staticmethod
+    def _canonical_tier_id(c_id: str, lvl: Dict[str, Any], t_idx: int) -> str:
+        """Compute the exact canonical Tier ID used in prompts, schemas, and lookup tables."""
+        return str(lvl.get("id") or lvl.get("tier_id") or f"{c_id}_tier_{t_idx + 1}").strip()
+
+    @staticmethod
+    def _resolve_criterion_def(
+        judgement_crit_id: Optional[str],
+        j_idx: int,
+        crit_lookup: Dict[str, Tuple[str, Dict[str, Any]]],
+        rubric_criteria: Optional[List[Dict[str, Any]]],
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Resolve criterion definition by exact ID, lowercase/name alias, or positional index."""
+        raw_id = str(judgement_crit_id or "").strip()
+        for key in (raw_id, raw_id.lower(), re.sub(r"_tier[_\-]?\d+$", "", raw_id, flags=re.IGNORECASE)):
+            if key and key in crit_lookup:
+                return crit_lookup[key]
+        if rubric_criteria:
+            fallback_idx = j_idx if j_idx < len(rubric_criteria) else 0
+            crit = rubric_criteria[fallback_idx]
+            c_id = str(crit.get("id") or f"crit_{fallback_idx + 1}").strip()
+            return c_id, crit
+        return raw_id or f"crit_{j_idx + 1}", None
+
+    @classmethod
+    def _resolve_rubric_tier(
+        cls,
+        raw_tier_id: Optional[str],
+        c_id: str,
+        levels: List[Dict[str, Any]],
+    ) -> Tuple[Optional[Dict[str, Any]], str, List[str]]:
+        """Resolve an LLM-returned tier_id against criterion levels with defensive normalization.
+
+        Supports canonical IDs, stored UUIDs, tier level names, and fallback extraction for
+        compound '<prefix>_tier_<index>' or 'tier_<index>' values before failing.
+        """
+        expected_keys = [cls._canonical_tier_id(c_id, lvl, idx) for idx, lvl in enumerate(levels)]
+        cand = str(raw_tier_id or "").strip()
+        if not levels:
+            return None, cand, expected_keys
+
+        cand_lower = cand.lower()
+
+        # Pass 1: Exact match against canonical ID, DB ID, compound '<c_id>_tier_<n>', or tier label
+        for idx, lvl in enumerate(levels):
+            canonical = expected_keys[idx]
+            exact_candidates = {
+                canonical,
+                str(lvl.get("id") or "").strip(),
+                str(lvl.get("tier_id") or "").strip(),
+                f"{c_id}_tier_{idx + 1}",
+                str(lvl.get("level_name") or "").strip(),
+                str(lvl.get("name") or "").strip(),
+            }
+            if cand and cand in exact_candidates:
+                return lvl, canonical, expected_keys
+
+        # Pass 2: Case-insensitive match including short 'tier_<n>' / 'tier <n>' labels
+        for idx, lvl in enumerate(levels):
+            canonical = expected_keys[idx]
+            norm_candidates = {
+                canonical.lower(),
+                str(lvl.get("id") or "").strip().lower(),
+                str(lvl.get("tier_id") or "").strip().lower(),
+                f"{c_id}_tier_{idx + 1}".lower(),
+                f"tier_{idx + 1}",
+                f"tier-{idx + 1}",
+                f"tier {idx + 1}",
+                str(lvl.get("level_name") or "").strip().lower(),
+                str(lvl.get("name") or "").strip().lower(),
+            }
+            if cand_lower and cand_lower in norm_candidates:
+                return lvl, canonical, expected_keys
+
+        # Pass 3: Extract index from '<any_prefix>_tier_<index>' or 'tier_<index>'
+        idx_match = re.search(r"(?:_tier|^tier)[_\-\s]?(\d+)$", cand, flags=re.IGNORECASE)
+        if idx_match:
+            tier_idx = int(idx_match.group(1)) - 1
+            if 0 <= tier_idx < len(levels):
+                return levels[tier_idx], expected_keys[tier_idx], expected_keys
+
+        return None, cand, expected_keys
+
     def evaluate_with_phase5_prompt(
         # Self reference
         self,
@@ -910,38 +993,25 @@ class GeminiEvaluationService:
         )
 
         # 1. Format rubric criteria into structured text representation
-        # Initialize list of formatted rubric text blocks
         rubric_blocks = []
-        # Create map of criterion ID to criterion dictionary
-        crit_lookup = {}
-        # Iterate over criteria
+        crit_lookup: Dict[str, Tuple[str, Dict[str, Any]]] = {}
         for idx, crit in enumerate(rubric_criteria):
-            # Resolve criterion ID
-            c_id = str(crit.get("id") or f"crit_{idx+1}")
-            # Resolve criterion name
+            c_id = str(crit.get("id") or f"crit_{idx+1}").strip()
             c_name = crit.get("name") or crit.get("criterion_name") or f"Criterion {idx+1}"
-            # Resolve criterion description
             c_desc = crit.get("description", "")
-            # Resolve criterion weight
             c_weight = float(crit.get("weight") or 25.0)
-            # Store in lookup map
-            crit_lookup[c_id] = crit
+            crit_lookup[c_id] = (c_id, crit)
+            crit_lookup.setdefault(c_id.lower(), (c_id, crit))
+            crit_lookup.setdefault(str(c_name).strip().lower(), (c_id, crit))
+            crit_lookup.setdefault(f"crit_{idx+1}", (c_id, crit))
 
-            # Initialize lines for tier descriptions
             tier_lines = []
-            # Extract tiers list
             levels = crit.get("levels") or crit.get("tiers") or []
-            # Iterate through tiers
             for t_idx, lvl in enumerate(levels):
-                # Resolve tier ID
-                t_id = str(lvl.get("id") or f"{c_id}_tier_{t_idx+1}")
-                # Resolve tier name
+                t_id = self._canonical_tier_id(c_id, lvl, t_idx)
                 t_name = lvl.get("level_name") or lvl.get("name") or f"Tier {t_idx+1}"
-                # Resolve tier points
                 t_pts = float(lvl.get("points") if lvl.get("points") is not None else 0.0)
-                # Resolve tier description
                 t_desc = lvl.get("description", "")
-                # Append tier line
                 tier_lines.append(f"    - Tier ID '{t_id}': {t_name} ({t_pts} pts) -> {t_desc}")
 
             # Assemble complete criterion block
@@ -1077,43 +1147,36 @@ class GeminiEvaluationService:
         use_direct_criterion_points = rubric_points_sum > 0 and abs(rubric_points_sum - resolved_target_max) < 0.01
 
         # Iterate through LLM criteria judgements
-        for judgement in raw_output.criteria:
-            # Retrieve criterion configuration from lookup map
-            crit_def = crit_lookup.get(judgement.criterion_id)
-            # If not found by direct ID, match by index
-            if not crit_def and rubric_criteria:
-                # Fallback to first criterion
-                crit_def = rubric_criteria[0]
+        for j_idx, judgement in enumerate(raw_output.criteria):
+            resolved_c_id, crit_def = self._resolve_criterion_def(
+                judgement.criterion_id, j_idx, crit_lookup, rubric_criteria
+            )
 
-            # Resolve criterion name
+            # Resolve criterion name & weight
             c_name = crit_def.get("name") or crit_def.get("criterion_name") or "Criterion" if crit_def else "Criterion"
-            # Resolve criterion weight
             c_weight = float(crit_def.get("weight") or 0.0) if crit_def else 0.0
-            # Accumulate weight sum
             total_weight_sum += c_weight
 
-            # Extract available tiers
+            # Extract available tiers and resolve tier ID using exact + defensive normalization
             levels = crit_def.get("levels") or crit_def.get("tiers") or [] if crit_def else []
+            matched_tier, resolved_tier_id, expected_tier_keys = self._resolve_rubric_tier(
+                judgement.tier_id, resolved_c_id, levels
+            )
 
-            # Find matching tier definition by tier_id
-            matched_tier = None
-            # Iterate through levels to verify tier belongs to criterion
-            for lvl in levels:
-                # Check if level ID or name matches chosen tier ID
-                lvl_id = str(lvl.get("id") or "")
-                # Check ID match
-                if lvl_id == judgement.tier_id or lvl.get("level_name") == judgement.tier_id:
-                    # Set matched tier
-                    matched_tier = lvl
-                    # Break loop
-                    break
-
-            # If chosen tier_id was invalid, fallback to lowest tier
+            # If chosen tier_id is genuinely unrecognized, log expected keys vs received value and fall back to lowest tier
             if not matched_tier and levels:
-                # Fallback to last (lowest) tier
-                matched_tier = levels[-1]
-                # Log invalid tier selection
-                logger.warning(f"LLM selected unrecognized tier '{judgement.tier_id}' for criterion '{c_name}'. Defaulting to lowest tier.")
+                lowest_idx = min(
+                    range(len(levels)),
+                    key=lambda idx_l: float(levels[idx_l].get("points"))
+                    if levels[idx_l].get("points") is not None
+                    else float("-inf"),
+                )
+                matched_tier = levels[lowest_idx]
+                resolved_tier_id = expected_tier_keys[lowest_idx] if lowest_idx < len(expected_tier_keys) else judgement.tier_id
+                logger.warning(
+                    f"LLM selected unrecognized tier '{judgement.tier_id}' for criterion '{c_name}'. "
+                    f"Expected keys {expected_tier_keys}, got '{judgement.tier_id}'. Defaulting to lowest tier."
+                )
 
             # Resolve points for selected tier
             crit_max = get_criterion_max_points(crit_def) if crit_def else 4.0
@@ -1147,9 +1210,9 @@ class GeminiEvaluationService:
 
             # Append structured criterion evaluation detail
             detailed_evaluations.append({
-                "criterion_id": judgement.criterion_id,
+                "criterion_id": resolved_c_id,
                 "criterion_name": c_name,
-                "tier_id": judgement.tier_id,
+                "tier_id": resolved_tier_id,
                 "tier_name": tier_name,
                 "tier_points": tier_pts,
                 "max": round(crit_allocated_marks, 2),

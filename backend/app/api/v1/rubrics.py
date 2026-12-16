@@ -58,13 +58,15 @@ def _format_criterion(crit: RubricCriterion) -> RubricCriterionSchema:
     # Check if raw levels is a list
     if isinstance(raw_levels, list):
         # Iterate through each level dictionary
-        for lvl in raw_levels:
+        for t_idx, lvl in enumerate(raw_levels):
             # Check if level item is a dictionary
             if isinstance(lvl, dict):
                 # Append structured RubricLevel model instance
                 levels.append(
                     # Instantiate RubricLevel
                     RubricLevel(
+                        # Preserve or derive deterministic tier ID
+                        id=str(lvl.get("id") or f"{crit.id}_tier_{t_idx + 1}"),
                         # Set tier title
                         level_name=lvl.get("level_name", "Tier"),
                         # Set point value
@@ -182,10 +184,12 @@ def create_rubric(
     for idx, c in enumerate(payload.criteria or []):
         crit_id = str(uuid.uuid4())
         crit_name = (c.criterion_name or c.name or f"Criterion {idx + 1}").strip()
-        levels_data = [
-            lvl.model_dump() if hasattr(lvl, "model_dump") else (lvl.dict() if hasattr(lvl, "dict") else lvl)
-            for lvl in (c.levels or [])
-        ]
+        levels_data = []
+        for t_idx, lvl in enumerate(c.levels or []):
+            lvl_dict = lvl.model_dump() if hasattr(lvl, "model_dump") else (lvl.dict() if hasattr(lvl, "dict") else dict(lvl))
+            if not lvl_dict.get("id"):
+                lvl_dict["id"] = f"{crit_id}_tier_{t_idx + 1}"
+            levels_data.append(lvl_dict)
 
         if c.max_points is not None and float(c.max_points) > 0:
             max_pts = float(c.max_points)
@@ -316,8 +320,13 @@ async def upload_rubric_file(
     for idx, c_def in enumerate(parsed_rubric.criteria):
         crit_id = str(uuid.uuid4())
         levels_data = [
-            {"level_name": lvl.level_name, "points": lvl.points, "description": lvl.description}
-            for lvl in c_def.levels
+            {
+                "id": str(getattr(lvl, "id", None) or f"{crit_id}_tier_{t_idx + 1}"),
+                "level_name": lvl.level_name,
+                "points": lvl.points,
+                "description": lvl.description,
+            }
+            for t_idx, lvl in enumerate(c_def.levels)
         ]
         new_crit = RubricCriterion(
             id=crit_id,

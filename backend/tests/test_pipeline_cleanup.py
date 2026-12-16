@@ -780,3 +780,149 @@ def test_full_core_pipeline_store_evaluate_fetch_and_cascade_delete(tmp_path):
     finally:
         db.close()
 
+
+def test_phase5_tier_resolution_compound_uuid_and_prefix_normalization(caplog):
+    """Ensure <uuid>_tier_<n> matches DB levels without 'id' and any '_tier_<n>' prefix normalizes cleanly."""
+    crit_uuid_1 = "1925cc75-ac2a-46b8-a64e-ddb42db6a084"
+    crit_uuid_2 = "7c88d910-bb12-40a1-9e11-aaabbbccc111"
+    rubric = [
+        {
+            "id": crit_uuid_1,
+            "name": "Correctness",
+            "weight": 50.0,
+            # DB levels stored without explicit 'id' keys (just like rubrics.py inserts)
+            "levels": [
+                {"level_name": "Exemplary", "points": 20.0, "description": "Complete"},
+                {"level_name": "Proficient", "points": 16.0, "description": "Minor gaps"},
+                {"level_name": "Developing", "points": 12.0, "description": "Basic"},
+                {"level_name": "Beginning", "points": 6.0, "description": "Incomplete"},
+            ],
+        },
+        {
+            "id": crit_uuid_2,
+            "name": "Modularity",
+            "weight": 50.0,
+            # DB levels with explicit UUID tier IDs where model still responds with '<prefix>_tier_2'
+            "levels": [
+                {"id": "tier-uuid-a", "level_name": "Exemplary", "points": 20.0, "description": "Modular"},
+                {"id": "tier-uuid-b", "level_name": "Proficient", "points": 16.0, "description": "Clean"},
+                {"id": "tier-uuid-c", "level_name": "Developing", "points": 12.0, "description": "Okay"},
+                {"id": "tier-uuid-d", "level_name": "Beginning", "points": 6.0, "description": "Monolithic"},
+            ],
+        },
+    ]
+
+    interaction_json = {
+        "readable": True,
+        "prompt_injection_detected": False,
+        "criteria": [
+            {
+                "criterion_id": crit_uuid_1,
+                "tier_id": f"{crit_uuid_1}_tier_3",
+                "confidence": 0.95,
+                "justification": "Matches Developing tier.",
+                "evidence": ["partial implementation"],
+            },
+            {
+                "criterion_id": crit_uuid_2,
+                "tier_id": "some-other-prefix_tier_2",
+                "confidence": 0.90,
+                "justification": "Matches Proficient tier.",
+                "evidence": ["separate helper"],
+            },
+        ],
+        "overall_feedback": "Solid attempt.",
+        "strengths": ["Clear functions"],
+        "improvements": ["Handle edge cases"],
+        "flags": [],
+        "ai_plagiarism_percentage": 5.0,
+        "ai_likelihood_rating": "Low",
+        "ai_plagiarised_words": [],
+        "peer_plagiarism_percentage": 0.0,
+        "peer_plagiarised_words": [],
+    }
+
+    captured_prompts = []
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            captured_prompts.append(kwargs.get("input", ""))
+            return SimpleNamespace(output_text=json.dumps(interaction_json), steps=[])
+
+    fake_client = SimpleNamespace(interactions=FakeInteractions())
+
+    with caplog.at_level("WARNING"):
+        with patch.object(gemini_service, "client", fake_client):
+            res = gemini_service.evaluate_with_phase5_prompt(
+                submission_text="def solve(): return 42",
+                rubric_criteria=rubric,
+                max_score=40.0,
+            )
+
+    assert f"Tier ID '{crit_uuid_1}_tier_3'" in captured_prompts[0]
+    assert res["score"] == 28.0  # 12.0 (tier 3) + 16.0 (tier 2)
+    assert res["criteria_evaluations"][0]["tier_id"] == f"{crit_uuid_1}_tier_3"
+    assert res["criteria_evaluations"][0]["tier_points"] == 12.0
+    assert res["criteria_evaluations"][1]["tier_id"] == "tier-uuid-b"
+    assert res["criteria_evaluations"][1]["tier_points"] == 16.0
+    assert not any("unrecognized tier" in rec.message for rec in caplog.records)
+
+
+def test_phase5_tier_resolution_genuine_mismatch_logs_expected_keys(caplog):
+    """Genuine unrecognized tier logs expected keys vs received value and picks lowest tier."""
+    crit_uuid = "crit-abc-123"
+    rubric = [
+        {
+            "id": crit_uuid,
+            "name": "Clarity",
+            "weight": 100.0,
+            "levels": [
+                {"id": f"{crit_uuid}_tier_1", "level_name": "High", "points": 10.0},
+                {"id": f"{crit_uuid}_tier_2", "level_name": "Low", "points": 2.0},
+            ],
+        }
+    ]
+    interaction_json = {
+        "readable": True,
+        "prompt_injection_detected": False,
+        "criteria": [
+            {
+                "criterion_id": crit_uuid,
+                "tier_id": "invalid_tier_99",
+                "confidence": 0.9,
+                "justification": "N/A",
+                "evidence": ["x"],
+            }
+        ],
+        "overall_feedback": "Check manually.",
+        "strengths": [],
+        "improvements": [],
+        "flags": [],
+        "ai_plagiarism_percentage": 0.0,
+        "ai_likelihood_rating": "Low",
+        "ai_plagiarised_words": [],
+        "peer_plagiarism_percentage": 0.0,
+        "peer_plagiarised_words": [],
+    }
+    fake_client = SimpleNamespace(
+        interactions=SimpleNamespace(
+            create=lambda **kw: SimpleNamespace(output_text=json.dumps(interaction_json), steps=[])
+        )
+    )
+
+    with caplog.at_level("WARNING"):
+        with patch.object(gemini_service, "client", fake_client):
+            res = gemini_service.evaluate_with_phase5_prompt(
+                submission_text="Sample text",
+                rubric_criteria=rubric,
+                max_score=10.0,
+            )
+
+    assert res["score"] == 2.0
+    warn_msgs = [r.message for r in caplog.records if "unrecognized tier" in r.message]
+    assert len(warn_msgs) == 1
+    assert f"'{crit_uuid}_tier_1'" in warn_msgs[0]
+    assert f"'{crit_uuid}_tier_2'" in warn_msgs[0]
+    assert "got 'invalid_tier_99'" in warn_msgs[0]
+
+

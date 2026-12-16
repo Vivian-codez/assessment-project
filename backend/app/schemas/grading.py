@@ -389,9 +389,13 @@ class EvaluationResult(BaseModel):
 # Schema representing an individual criterion tier judgment in Phase 5 autograding prompt
 class Phase5CriterionTierJudgement(BaseModel):
     # Unique identifier of the criterion evaluated
-    criterion_id: str = Field(description="Unique identifier of the criterion evaluated")
+    criterion_id: str = Field(
+        description="Exact Criterion ID string copied verbatim from <rubric> (e.g., criterion UUID or 'crit_1')"
+    )
     # Tier identifier chosen by LLM whose descriptor best matches student work
-    tier_id: str = Field(description="Chosen tier identifier whose descriptor best matches the evidence")
+    tier_id: str = Field(
+        description="Exact Tier ID string copied verbatim from Available Tiers in <rubric> (e.g., '<criterion_id>_tier_1')"
+    )
     # Qualitative justification explaining why this tier was selected
     justification: str = Field(description="Explanation of why this tier was selected")
     # 1 to 3 direct quotes or precise file/line locations from the student submission

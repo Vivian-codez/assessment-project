@@ -11,6 +11,8 @@ from app.schemas.base import VerismBaseModel
 
 # Schema representing an individual performance level tier within a rubric criterion
 class RubricLevel(VerismBaseModel):
+    # Canonical tier identifier matching '<criterion_id>_tier_<n>' or custom UUID
+    id: Optional[str] = None
     # Name or tier label of this level (e.g., Exemplary, Proficient, Needs Work)
     level_name: str
     # Point value associated with achieving this level

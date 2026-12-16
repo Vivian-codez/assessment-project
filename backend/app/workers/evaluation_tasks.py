@@ -514,19 +514,27 @@ def run_evaluation_batch_logic(
                 .first()
             )
             if local_rubric and local_rubric.criteria:
-                rubric_criteria_list = [
-                    {
-                        "id": c.id,
-                        "name": c.criterion_name or c.name or "Criterion",
-                        "criterion_name": c.criterion_name or c.name or "Criterion",
-                        "description": c.description or "",
-                        "weight": c.weight or 25.0,
-                        "max_score": get_criterion_max_points(c),
-                        "max_points": get_criterion_max_points(c),
-                        "levels": c.levels or [],
-                    }
-                    for c in local_rubric.criteria
-                ]
+                rubric_criteria_list = []
+                for c in local_rubric.criteria:
+                    normalized_levels = []
+                    for t_idx, lvl in enumerate(c.levels or []):
+                        if isinstance(lvl, dict):
+                            lvl_copy = dict(lvl)
+                            if not lvl_copy.get("id"):
+                                lvl_copy["id"] = f"{c.id}_tier_{t_idx + 1}"
+                            normalized_levels.append(lvl_copy)
+                    rubric_criteria_list.append(
+                        {
+                            "id": c.id,
+                            "name": c.criterion_name or c.name or "Criterion",
+                            "criterion_name": c.criterion_name or c.name or "Criterion",
+                            "description": c.description or "",
+                            "weight": c.weight or 25.0,
+                            "max_score": get_criterion_max_points(c),
+                            "max_points": get_criterion_max_points(c),
+                            "levels": normalized_levels,
+                        }
+                    )
 
         # Ensure performance tiers (levels) with real points exist if not provided
         for c_idx, crit in enumerate(rubric_criteria_list):
